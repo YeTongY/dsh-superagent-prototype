@@ -13,6 +13,7 @@ let h: Host
 beforeEach(async () => { h = await startRuntime() })
 afterEach(async () => { await h.stop() })
 const words = (count: number) => Array.from({ length: count }, () => 'word').join(' ')
+const emptyIds = [undefined, '', ' \t\n ', null] as const
 const read = (resource: string, page: { offset?: number; limit?: number } = {}) =>
   h.runTool(h.routerId, 'orchestrator_read', { resource, ...page })
 
@@ -153,6 +154,49 @@ it('answers every routing tool in one shape: the decision it recorded, why, and 
   expect(TICKET_STATES).toContain(stopped.ticket.state)
 })
 
+it('ignores ticket IDs for accept and ignore and requires a nonblank one for attach and stop', async () => {
+  const original = feishu('40', '@bot 检查当前设置。')
+  const decisions = [...emptyIds, 'unrelated-ticket'].flatMap((id, index) => {
+    const request = feishu(`41${index}`, '@bot 修改当前设置。')
+    const chat = feishu(`42${index}`, '@bot 谢谢。')
+    h.runtime.receive(request)
+    h.runtime.receive(chat)
+    const fields = id === undefined ? {} : { ticket_id: id }
+    return [
+      { ...fields, kind: 'accept', trigger_id: request.id, title: 'Update settings', worktree_name: 'update-settings', acknowledgement: '收到。' },
+      { ...fields, kind: 'ignore', trigger_id: chat.id, reason: 'Thanks only.' },
+    ]
+  })
+  h.runtime.receive(original)
+  await h.runtime.idle()
+  const needsTicket = (['attach', 'stop'] as const).flatMap(kind => emptyIds.map(id => ({
+    kind, trigger_id: original.id, ...(id === undefined ? {} : { ticket_id: id }),
+  })))
+  const lookup = vi.spyOn(h.runtime.store.tickets, 'get')
+  const { results } = await h.runTool(h.routerId, 'orchestrator_route', { decisions: [...needsTicket, ...decisions] })
+  expect(results).toEqual([
+    ...needsTicket.map(({ kind }) => ({ kind, trigger_id: original.id, refused: `${kind} needs ticket_id` })),
+    ...decisions.map(({ kind, trigger_id }) => expect.objectContaining({ kind, trigger_id, decision: kind })),
+  ])
+  for (const id of ['', ' \t\n ', 'unrelated-ticket']) expect(lookup).not.toHaveBeenCalledWith(id)
+})
+
+it('rejects absent or blank required ticket IDs and still resolves valid IDs for direct ticket tools', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const names = ['orchestrator_ticket_request_status', 'orchestrator_ticket_note', 'orchestrator_ticket_retry']
+  for (const name of names) {
+    const fields = name === 'orchestrator_ticket_note' ? { text: 'A fact from another ticket.' } : {}
+    const run = (id: string | null | undefined) => h.runTool(h.routerId, name, { ...fields, ...(id === undefined ? {} : { ticket_id: id }) })
+    const lookup = vi.spyOn(h.runtime.store.tickets, 'get')
+    for (const id of emptyIds) await expect(run(id)).rejects.toMatchObject({ name: 'ZodError' })
+    for (const id of emptyIds) expect(lookup).not.toHaveBeenCalledWith(id)
+    lookup.mockRestore()
+    await expect(run('unknown-ticket')).rejects.toMatchObject({ code: 'unknownTicket' })
+    if (name === 'orchestrator_ticket_retry') await h.runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'Build failed.' })
+    await expect(run(ticket.id)).resolves.toMatchObject({ ticket: { ticket_id: ticket.id } })
+  }
+})
+
 it('routes several triggers in one call, in order, and answers a refused or failed item without undoing the others', async () => {
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const thanks = feishu('2', '@bot 谢谢'), request = feishu('3', '@bot 另一个问题'), other = feishu('4', '@bot 顺便看看这个'), more = feishu('6', '@bot 还有这个')
@@ -273,6 +317,40 @@ it('returns where a reply stands: sent, or dropped when its conversation can no 
   expect(await reply('修好了。')).toEqual({ status: 'sent' })
   vi.mocked(Commands.prototype.lark).mockRejectedValue(new CliError('the message was withdrawn', 230011))
   expect(await reply('修好了，请看 PR。')).toEqual({ status: 'dropped' })
+})
+
+it('normalizes optional reply IDs and blank human_action while preserving attention validation', async () => {
+  const ask = feishu('50', '@bot 支持桌面端吗？')
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('51', '@bot 修一下回归'))
+  const run = (args: Record<string, unknown>) => h.runTool(h.routerId, 'orchestrator_reply', args)
+  const report = (args: Record<string, unknown>) => h.runTool(sessionId, 'orchestrator_report', args)
+  h.runtime.receive(ask)
+  await h.runtime.idle()
+
+  const reply = vi.spyOn(h.runtime.engine, 'reply')
+  const answer = { purpose: 'answer', trigger_id: ask.id, text: '支持桌面端。' }
+  for (const id of emptyIds) {
+    const optional = id === undefined ? {} : { ticket_id: id, human_action: id }
+    await expect(run({ ...answer, ...optional })).resolves.toEqual({ status: 'sent' })
+    expect(reply).toHaveBeenLastCalledWith({ purpose: 'answer', triggerId: ask.id, text: answer.text })
+  }
+  await expect(run({ ...answer, ticket_id: 'unknown-ticket' })).rejects.toMatchObject({ code: 'unknownTicket' })
+
+  await report({ state: 'progress', summary: 'Needs a decision.', human_action: 'Desktop too?' })
+  const attention = { purpose: 'attention', ticket_id: ticket.id, text: '还需要支持桌面端吗？' }
+  for (const human_action of emptyIds) {
+    await expect(run({ ...attention, ...(human_action === undefined ? {} : { human_action }) })).rejects.toMatchObject({ code: 'notAttention' })
+  }
+  await expect(run({ ...attention, human_action: 'Desktop too?' })).resolves.toEqual({ status: 'sent' })
+
+  await report({ state: 'ready', summary: 'Done.' })
+  const result = { purpose: 'result', ticket_id: ticket.id, text: '修好了。' }
+  for (const id of emptyIds) {
+    const optional = id === undefined ? {} : { trigger_id: id, human_action: id }
+    await expect(run({ ...result, ...optional })).resolves.toEqual({ status: 'sent' })
+    expect(reply).toHaveBeenLastCalledWith({ purpose: 'result', ticketId: ticket.id, text: result.text })
+  }
+  await expect(run({ ...result, trigger_id: 'unknown-trigger' })).rejects.toMatchObject({ code: 'unknownTrigger' })
 })
 
 it('checks an acknowledgement against the IM word limit, not a character count', async () => {
@@ -440,6 +518,27 @@ it('relays a worker\'s report with its ticket card and the start of its summary,
   expect(report.ticket).not.toHaveProperty('preview')
   // The end of the ticket, which the ready report brought, comes with its card.
   expect(notices().at(-1)).toMatchObject({ ticket_ended: { ticket_id: ticket.id, state: 'completed' } })
+})
+
+it('treats blank Worker report references as absent and only clears a progress question on explicit null', async () => {
+  const { trigger, ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const progress = (fields: Record<string, unknown> = {}) => h.runTool(sessionId, 'orchestrator_report', {
+    state: 'progress', summary: 'Checking the regression.', ...fields,
+  })
+  await expect(progress({ human_action: 'Desktop too?', question_for_trigger_id: 'unknown-trigger' }))
+    .rejects.toMatchObject({ code: 'notAsker' })
+  const asked = await progress({ human_action: 'Desktop too?', question_for_trigger_id: trigger.id })
+  expect(asked).toMatchObject({ notification: 'orchestrator', attention: { question: 'Desktop too?', triggerId: trigger.id } })
+  for (const id of emptyIds) {
+    const fields = id === undefined ? {} : { question_for_trigger_id: id, reply_to_trigger_id: id, human_action: id ?? '' }
+    await expect(progress(fields)).resolves.toEqual({ reported: true, notification: 'internal_only', attention: asked.attention })
+    expect(h.runtime.store.tickets.get(ticket.id)?.attention).toEqual(asked.attention)
+  }
+  await expect(progress({ human_action: null })).resolves.toEqual({ reported: true, notification: 'internal_only' })
+  expect(h.runtime.store.tickets.get(ticket.id)?.attention).toBeUndefined()
+  await expect(progress({ reply_to_trigger_id: 'unknown-trigger' })).rejects.toMatchObject({ code: 'notAnswerable' })
+  await expect(progress({ reply_to_trigger_id: trigger.id })).resolves.toEqual({ reported: true, notification: 'orchestrator' })
+  expect(h.runtime.store.tickets.get(ticket.id)?.answers).toContain(trigger.id)
 })
 
 it('tells the main Session of the settings, prompts, requeues and unsubscriptions others made, never of its own', async () => {
