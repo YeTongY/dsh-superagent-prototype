@@ -69,6 +69,13 @@ export const RuleSchema = z.object({ id: RuleIdSchema, name: z.string().trim().m
 export type Rule = z.infer<typeof RuleSchema>
 export const RoleModelSchema = z.object({ provider: z.string().trim().min(1), model: z.string().trim().min(1), reasoningEffort: z.string().trim().min(1).optional() }).strict()
 export type RoleModel = z.infer<typeof RoleModelSchema>
+/** Model choices for all managed agent roles, saved together as one settings block. */
+export const RoleModelsSchema = z.object({
+  orchestrator: RoleModelSchema.nullable(),
+  worker: RoleModelSchema.nullable(),
+  reporter: RoleModelSchema.nullable(),
+}).strict()
+export type RoleModels = z.infer<typeof RoleModelsSchema>
 
 export const AllowedSchema = z.object({ id: z.string().trim().min(1).max(200), name: z.string().trim().max(100).optional() }).strict()
 const Weak = z.enum(['inferred', 'ignore'])
@@ -102,9 +109,14 @@ export const SettingsSchema = z.object({
   policy: PolicyConfigSchema.default(() => PolicyConfigSchema.parse({})),
   eval: EvalConfigSchema.default(() => EvalConfigSchema.parse({})),
   executor: ExecutorConfigSchema.default(() => ExecutorConfigSchema.parse({})),
+  reporterModel: RoleModelSchema.nullable().default(null),
 }).strict()
 export type Settings = z.infer<typeof SettingsSchema>
-export type SettingsBlock = 'policy' | 'eval' | 'executor' | `source:${string}`
+/** Project model choices from the existing assessment/executor fields and the Reporter field. */
+export function roleModels(settings: Settings): RoleModels {
+  return { orchestrator: settings.eval.model, worker: settings.executor.model, reporter: settings.reporterModel }
+}
+export type SettingsBlock = 'policy' | 'eval' | 'executor' | 'models' | `source:${string}`
 export type SettingsSave = SettingsBlock | 'pause'
 export type SettingsOrigin = 'panel' | 'tool' | 'sync'
 

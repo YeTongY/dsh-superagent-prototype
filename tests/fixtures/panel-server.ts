@@ -13,7 +13,7 @@ import type { DecisionRow, DroppedReply, HistoryView, Problem, ProjectOrchestrat
   TicketRow, TicketStage,
   TriggerRow, UpdateCheckResult, UpdateStatusView } from '../../src/client/api.ts'
 import { SETUP_FIELDS } from '../../src/deployment.ts'
-import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema } from '../../src/policy.ts'
+import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, RoleModelsSchema, SettingsSchema, roleModels } from '../../src/policy.ts'
 import { SetupError, type SetupCode } from '../../src/setup.ts'
 import { feishuChannel } from '../../src/sources/feishu-trigger.ts'
 import { githubChannel } from '../../src/sources/github-trigger.ts'
@@ -194,7 +194,9 @@ const settingsView = (): ApiResponse<'GET settings'> => ({
   project_orchestrators: server.projectOrchestrators,
   blocks: { policy: { value: server.settings.policy, revision: server.revisions.policy ?? 0 },
     eval: { value: server.settings.eval, revision: server.revisions.eval ?? 0 },
-    executor: { value: server.settings.executor, revision: server.revisions.executor ?? 0 } },
+    executor: { value: server.settings.executor, revision: server.revisions.executor ?? 0 },
+    models: { value: { orchestrator: server.settings.eval.model, worker: server.settings.executor.model,
+      reporter: server.settings.reporterModel }, revision: server.revisions.models ?? 0 } },
   sources: sourceSettings(),
   environment: { root: '/srv/dsh-superagent/work', variables: [
     { owner: 'executor', enabled: true, variables: [{ key: 'DSH_SUPERAGENT_DIR', description: { zh: '工单的执行目录',
@@ -284,7 +286,7 @@ function initial(): PanelServer {
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
         name: 'Widgets Bot' } } },
-    settings, revisions: { policy: 3, eval: 1, executor: 0 },
+    settings, revisions: { policy: 3, eval: 1, executor: 0, models: 0 },
     prompts: { masterId: 'master', sections: TEAM_SECTIONS, skillName: SKILL_NAME.source, builtin: ['feishu', 'github'],
       skillPrefix: SKILL_PREFIX, revision: 0, current: { ...defaults, config: defaultPrompts() },
       defaults: defaultPrompts(), parts: Object.entries(builtInParts()).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) })),
@@ -401,14 +403,21 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'PUT settings/:block': { body: true, answer: ({ params: { block }, body }) => {
     const sourceId = block.startsWith('source:') ? block.slice(7) : undefined
     const source = sourceId ? kindOf(sourceId) : undefined
-    if (!['policy', 'eval', 'executor'].includes(block) && !source) return block.startsWith('source:') ? refuse(404, 'Source not found')
+    if (!['policy', 'eval', 'executor', 'models'].includes(block) && !source) return block.startsWith('source:') ? refuse(404, 'Source not found')
       : refuse(400, 'Invalid settings: block')
     if (body.revision !== (server.revisions[block] ?? 0)) return refuse(409, 'Settings changed. Reload before saving.')
+    const previousModels = roleModels(server.settings)
     let restarting = false
     if (block === 'policy') server.settings = { ...server.settings, policy: PolicyConfigSchema.parse(body.value) }
     else if (block === 'executor') server.settings = { ...server.settings, executor: ExecutorConfigSchema.parse(body.value) }
     else if (block === 'eval') server.settings = { ...server.settings, eval: EvalConfigSchema.parse(body.value) }
-    else if (source && sourceId) {
+    else if (block === 'models') {
+      const models = RoleModelsSchema.parse(body.value)
+      if (models.reporter?.provider === 'unavailable-provider') return refuse(400, 'Reporter model is unavailable', {
+        code: 'roleModelUnavailable', values: { role: 'reporter', error: 'provider route not found' } })
+      server.settings = { ...server.settings, eval: { ...server.settings.eval, model: models.orchestrator },
+        executor: { ...server.settings.executor, model: models.worker }, reporterModel: models.reporter }
+    } else if (source && sourceId) {
       const { enabled, config: value } = SourceSave.parse(body.value)
       const config = source.schema.parse(value)
       // As on the server, a changed CLI that fails its check refuses the save with the setup problem.
@@ -420,6 +429,14 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       server.settings = { ...server.settings, sources: { ...server.settings.sources, [sourceId]: { ...(sourceId !== source.kind ? { kind: source.kind } : {}), enabled, config } } }
     }
     server.revisions[block] = (server.revisions[block] ?? 0) + 1
+    const nextModels = roleModels(server.settings)
+    const changed = (role: keyof typeof previousModels) => JSON.stringify(previousModels[role]) !== JSON.stringify(nextModels[role])
+    if (block === 'models') {
+      if (changed('orchestrator')) server.revisions.eval = (server.revisions.eval ?? 0) + 1
+      if (changed('worker')) server.revisions.executor = (server.revisions.executor ?? 0) + 1
+    } else if ((block === 'eval' && changed('orchestrator')) || (block === 'executor' && changed('worker'))) {
+      server.revisions.models = (server.revisions.models ?? 0) + 1
+    }
     return { restarting, revision: server.revisions[block] }
   } },
   'GET policy/history': { answer: () => server.history },

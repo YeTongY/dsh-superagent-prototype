@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { UserError, type EngineForSettings } from '../core/index.ts'
-import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
+import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, RoleModelsSchema, SettingsSchema, policyEffects, policyVersion, roleModels } from '../policy.ts'
 import type { Settings as SettingsValue, SettingsBlock, SettingsOrigin, SettingsSave } from '../policy.ts'
 import type { SourceHost } from '../sources/host.ts'
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
@@ -31,7 +31,7 @@ interface Block {
   merge(settings: SettingsValue, value: unknown, id: string): SettingsValue
   guard?(current: SettingsValue, candidate: SettingsValue, origin: SettingsOrigin): void
 }
-const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
+const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'models' | 'source', Block> = {
   policy: {
     parse: (value, sources) => {
       const policy = PolicyConfigSchema.parse(value)
@@ -40,6 +40,14 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
     merge: (settings, value) => ({ ...settings, policy: value as SettingsValue['policy'] }),
   },
   eval: { parse: value => EvalConfigSchema.parse(value), merge: (settings, value) => ({ ...settings, eval: value as SettingsValue['eval'] }) },
+  models: {
+    parse: value => RoleModelsSchema.parse(value),
+    merge: (settings, value) => {
+      const models = value as ReturnType<typeof roleModels>
+      return { ...settings, eval: { ...settings.eval, model: models.orchestrator }, executor: { ...settings.executor, model: models.worker },
+        reporterModel: models.reporter }
+    },
+  },
   executor: {
     parse: value => ExecutorConfigSchema.parse(value),
     merge: (settings, value) => ({ ...settings, executor: value as SettingsValue['executor'] }),
@@ -108,8 +116,8 @@ export class Settings {
   /** Returns the current validated settings from `Store`. */
   current(): SettingsValue { return this.host.store.settings() }
   /**
-   * Returns an overview of all settings blocks with their current block revisions: full values for `pause`, `eval`, and
-   * `executor`; rule summaries and allowed-sender counts for `policy`; and instance status switches for `sources` (with `read: 'settings/<block>'` paths for full block reads).
+   * Returns an overview of all settings blocks with their current block revisions: full values for `pause`, `eval`, `executor`, and
+   * `models`; rule summaries and allowed-sender counts for `policy`; and instance status switches for `sources` (with `read: 'settings/<block>'` paths for full block reads).
    */
   view() {
     const { store, sources } = this.host
@@ -119,13 +127,14 @@ export class Settings {
       pause: { revision: revision('pause'), value: { paused: settings.paused } },
       eval: { revision: revision('eval'), value: settings.eval },
       executor: { revision: revision('executor'), value: settings.executor },
+      models: { revision: revision('models'), value: roleModels(settings) },
       policy: { revision: revision('policy'), rules: rules.map(rule => ({ id: rule.id, name: rule.name, enabled: rule.enabled })),
         allowed: Object.fromEntries(Object.entries(parts).map(([id, part]) => [id, part.allowed.length])), read: 'settings/policy' },
       sources: sources.instances(settings).map(({ id, kind, enabled, installed }) =>
         ({ id, kind, enabled, installed, revision: revision(`source:${id}`), read: `settings/source:${id}` })) }
   }
   /**
-   * Returns one settings block as accepted by `save` (`policy`, `eval`, `executor`, `pause` holding `{ paused }`, or
+   * Returns one settings block as accepted by `save` (`policy`, `eval`, `executor`, `models`, `pause` holding `{ paused }`, or
    * `source:<id>` holding `{ enabled, config }`) along with its current block revision.
    * @throws UserError (`unknownBlock`) when no such settings block exists.
    */
@@ -134,6 +143,7 @@ export class Settings {
     const settings = store.settings(), id = block.startsWith('source:') ? block.slice('source:'.length) : undefined
     const instance = id === undefined ? undefined : sources.instances(settings).find(item => item.id === id)
     const value = block === 'pause' ? { paused: settings.paused } : block === 'policy' || block === 'eval' || block === 'executor' ? settings[block]
+      : block === 'models' ? roleModels(settings)
       : instance ? { ...(instance.id !== instance.kind ? { kind: instance.kind } : {}), enabled: instance.enabled, config: instance.config } : undefined
     if (value === undefined) throw new UserError('unknownBlock', { block })
     return { block, revision: store.blockRevision(block as SettingsSave), value }
@@ -160,11 +170,16 @@ export class Settings {
     const parsed = rules.parse(value, sources, id)
     const current = store.settings()
     const candidate = rules.merge(current, parsed, id)
-    const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
-    const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null
-    if (model && JSON.stringify(model) !== JSON.stringify(previous)) {
+    const previousModels = roleModels(current), candidateModels = roleModels(candidate)
+    for (const role of ['orchestrator', 'worker', 'reporter'] as const) {
+      const model = candidateModels[role]
+      if (!model || JSON.stringify(model) === JSON.stringify(previousModels[role])) continue
       try { await resolveRoleModel(this.host.context, model) }
-      catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
+      catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        if (block === 'models') throw new UserError('roleModelUnavailable', { role, error: detail })
+        throw new UserError('modelUnavailable', { block, error: detail })
+      }
     }
     rules.guard?.(current, candidate, origin)
     if (setupChanged(current, candidate)) await this.host.setup.checkAccounts(block, candidate)
@@ -173,18 +188,29 @@ export class Settings {
     const old = store.settings()
     const settings = rules.merge(old, parsed, id)
     if (JSON.stringify(SettingsSchema.parse(settings)) === JSON.stringify(old)) {
-      const delivery = await sessions.delivery(`settings:${block}`)
+      const delivery = block === 'models' ? 'injected' : await sessions.delivery(`settings:${block}`)
       return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
     }
-    const restarting = setupChanged(old, settings) || !this.host.setup.configured()
+    const modelBlock = block === 'models'
+    const restarting = !modelBlock && (setupChanged(old, settings) || !this.host.setup.configured())
     const before = policyVersion(old), after = policyVersion(settings)
     const scope = (version: SettingsValue) => ({
       scope: (input: { source: string; meta: Record<string, unknown> }) => this.host.sources.scope(input, version) })
     const effects = before === after ? new Map() : policyEffects(store.tickets.open(), old, SettingsSchema.parse(settings), scope)
     const notified = [...effects.keys()]
-    const notifySessions = origin !== 'tool' && block !== 'source:feishu'
+    const notifySessions = origin !== 'tool' && block !== 'source:feishu' && !modelBlock
     store.atomic(() => {
-      store.saveSettings(SettingsSchema.parse(settings), { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
+      const oldModels = roleModels(old), nextModels = roleModels(settings)
+      const changed = (role: keyof typeof oldModels) => JSON.stringify(oldModels[role]) !== JSON.stringify(nextModels[role])
+      const revisionBlocks: SettingsSave[] = []
+      if (modelBlock) {
+        if (changed('orchestrator')) revisionBlocks.push('eval')
+        if (changed('worker')) revisionBlocks.push('executor')
+      } else if ((block === 'eval' && changed('orchestrator')) || (block === 'executor' && changed('worker'))) {
+        revisionBlocks.push('models')
+      }
+      store.saveSettings(SettingsSchema.parse(settings), { source: origin, block, policyVersion: after, policyChanged: before !== after, notified },
+        revisionBlocks)
       // Project Sessions cannot read the bot's global settings resource; the Feishu adapter applies new bindings to new events.
       if (notifySessions) {
         sessions.notify(...settingsNotice(block, changedPaths(old, settings)), block.startsWith('source:') ? block.slice(7) : undefined)
@@ -198,7 +224,7 @@ export class Settings {
     // When restarting, the notice stays pending until after the restart; `setup.restart()` defers until this call returns.
     const delivery = !notifySessions ? 'injected' : restarting ? 'pending' : await sessions.delivery(`settings:${block}`)
     if (restarting) this.host.setup.restart()
-    else this.host.requestPass()
+    else if (!modelBlock) this.host.requestPass()
     return { saved: true, revision: store.blockRevision(block), policy_changed: before !== after, restarting, context_delivery: delivery }
   }
   /** 管理面创建项目，复用版本校验、账号检查和原子设置保存路径。 */

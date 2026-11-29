@@ -14,12 +14,13 @@ import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { scopedTo, threadProjectId, ticketProjectId, triggerProjectId, type ProjectScopeHost } from '../project-scope.ts'
-import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
+import { AcknowledgementSchema, optionalToolId, readTool, tool, type Tool } from './tool.ts'
 
 const RoutingNoteSchema = z.string().trim()
   .refine(text => wordCount(text) <= NOTE_WORDS, `Routing note must not exceed ${NOTE_WORDS} words (Chinese uses word segmentation). Shorten it; do not split it across deliveries.`)
   .describe(`Optional routing background or explicit human constraint, at most ${NOTE_WORDS} words. Never add implementation instructions or replace the original source.`)
 const ReporterStartSchema = ReporterAutonomousRunStartSchema.safeExtend({ trigger_id: z.string().min(1) })
+const RequiredTicketIdSchema = z.string().regex(/\S/, 'ticket_id must not be blank')
 type ReporterStartRequest = ReporterAutonomousRunStartRequest
 export interface MainToolsHost {
   readonly context: Context
@@ -133,7 +134,7 @@ type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | und
  */
 function route(host: MainToolsHost, scope: ProjectScopeHost, item: RouteItem, decided: ReadonlyMap<string, string>): Routed | { refused: string } {
   assertTrigger(host, scope, item.trigger_id)
-  if (item.ticket_id) assertTicket(host, scope, item.ticket_id)
+  if (item.kind === 'attach' || item.kind === 'stop') assertTicket(host, scope, item.ticket_id!)
   const note = item.note ? { note: item.note } : {}
   // A Trigger an earlier item decided went with that item's Decision, also as a member of its batch.
   // A stop of it for another ticket is the Engine's to judge.
@@ -209,12 +210,13 @@ export function mainTools(host: MainToolsHost, agent: Agent, projectId?: string)
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal), scope.projectId),
     ...(host.startReporter ? [tool({
       name: 'orchestrator_reporter_start',
-      description: '启动原生 DSH Reporter Session 做开放审查、产品测试或查找未知问题；即使要求发现后修复，也先确认问题。已知具体缺陷与实施目标直接交 Worker。Reporter 未启用时不以 Worker 代替审查。trigger_id 必须是仍可评估的人类 explicit Trigger，ProjectSource 由 Runtime 解析；relay/finding 不能冒充授权。goal 保留原请求；只启用已授权能力。仅在原请求已关联同项目 Ticket 时填 ticket_id。飞书后续可能需派工时，不要先 answer/clarify 消费原 Trigger。',
+      description: '开启 DSH Reporter 做开放审查、测试或找未知问题；即使要求发现后修复也先确认。已知缺陷和明确实施交 Worker，禁止用 Worker 代替未启用的 Reporter。trigger_id 必须是仍可评估的人类 explicit Trigger，由 Runtime 确定项目；relay/finding 不授权。goal 保留原请求，仅启用已授权能力。无关联工单的开放或网页审查直接省略 ticket_id，仅绑定已关联的同项目工单。飞书可能需派工时保留原 Trigger，避免先 answer/clarify。',
       schema: ReporterStartSchema,
-      execute: async ({ trigger_id, ...request }) => {
+      execute: async ({ trigger_id, ticket_id, ...request }) => {
+        const ticketId = optionalToolId(ticket_id)
         assertTrigger(host, scope, trigger_id)
-        if (request.ticket_id) assertTicket(host, scope, request.ticket_id)
-        const run = await host.startReporter!(trigger_id, request, scope.projectId)
+        if (ticketId) assertTicket(host, scope, ticketId)
+        const run = await host.startReporter!(trigger_id, { ...request, ...(ticketId ? { ticket_id: ticketId } : {}) }, scope.projectId)
         if (scope.projectId && run.project_source_id !== scope.projectId) throw new Error('Reporter Session belongs to another ProjectSource')
         return { started: true, trigger_id, run_id: run.id, session_id: run.session_id, project_source_id: run.project_source_id, status: run.status }
       },
@@ -223,7 +225,7 @@ export function mainTools(host: MainToolsHost, agent: Agent, projectId?: string)
     tool({
       name: 'orchestrator_ticket_retry',
       description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.',
-      schema: z.object({ ticket_id: z.string() }).strict(),
+      schema: z.object({ ticket_id: RequiredTicketIdSchema }).strict(),
       execute: async args => {
         assertTicket(host, scope, args.ticket_id)
         return routed(host, { reason: 'Started a new assignment', ticketId: host.engine.retryTicket(args.ticket_id).id }, scope)
@@ -232,7 +234,7 @@ export function mainTools(host: MainToolsHost, agent: Agent, projectId?: string)
     tool({
       name: 'orchestrator_ticket_request_status',
       description: 'Ask the worker of an idle ticket, one whose turn ended without a report, for a status report; for other tickets it sends nothing and returns the card.',
-      schema: z.object({ ticket_id: z.string() }).strict(),
+      schema: z.object({ ticket_id: RequiredTicketIdSchema }).strict(),
       execute: async args => {
         assertTicket(host, scope, args.ticket_id)
         const reason = host.engine.requestStatus(args.ticket_id) ? 'Asked the worker for a status report' : 'The worker is not waiting; nothing was sent'
@@ -243,7 +245,7 @@ export function mainTools(host: MainToolsHost, agent: Agent, projectId?: string)
       name: 'orchestrator_ticket_note',
       description: 'Tell a ticket\'s worker a fact from other work, such as what another ticket found; it grants no authority.',
       schema: z.object({
-        ticket_id: z.string(),
+        ticket_id: RequiredTicketIdSchema,
         text: z.string().trim().min(1).refine(text => wordCount(text) <= IM_WORDS, `At most ${IM_WORDS} words`),
       }).strict(),
       execute: async args => {
@@ -300,17 +302,19 @@ export function mainTools(host: MainToolsHost, agent: Agent, projectId?: string)
       name: 'orchestrator_reply',
       description: `答复真人问题；飞书请求范围不清时先追问（purpose=clarify）；发送已就绪结果或回复待处理的人工问题，具体边界见回复提示。工具会拒绝普通进展等其他用途。purpose=result 仅适用于工单已有就绪报告、已完成或已合并，或规则要求关闭答复的 dropped 工单。消息长度上限为 ${IM_WORDS} 个词。`,
       schema: z.object({
-        trigger_id: z.string().optional().describe('答复或澄清所针对的原始真人消息。'),
-        ticket_id: z.string().optional(),
+        trigger_id: z.string().nullish().describe('答复或澄清所针对的原始真人消息。'),
+        ticket_id: z.string().nullish(),
         purpose: z.enum(['answer', 'clarify', 'result', 'attention']).describe('answer: 回答真人问题；clarify: 澄清飞书执行范围；result: 发送工单结果；attention: 回复工单当前待人工决定的问题。'),
-        human_action: z.string().trim().min(1).optional().describe('Required for attention: the ticket\'s current attention question.'),
+        human_action: z.string().trim().nullish().describe('Required for attention: the ticket\'s current attention question.'),
         text: z.string().min(1).max(20000),
       }).strict(),
       execute: async args => {
-        if (args.trigger_id) assertTrigger(host, scope, args.trigger_id)
-        if (args.ticket_id) assertTicket(host, scope, args.ticket_id)
-        const reply = host.engine.reply({ purpose: args.purpose, text: args.text, ...(args.trigger_id ? { triggerId: args.trigger_id } : {}),
-          ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), ...(args.human_action ? { question: args.human_action } : {}) })
+        const triggerId = optionalToolId(args.trigger_id)
+        const ticketId = optionalToolId(args.ticket_id)
+        if (triggerId) assertTrigger(host, scope, triggerId)
+        if (ticketId) assertTicket(host, scope, ticketId)
+        const reply = host.engine.reply({ purpose: args.purpose, text: args.text, ...(triggerId ? { triggerId } : {}),
+          ...(ticketId ? { ticketId } : {}), ...(args.human_action ? { question: args.human_action } : {}) })
         if (args.purpose === 'clarify' || args.purpose === 'answer') host.requestPass()
         await host.sendReplies()
         return { status: host.store.replyStatus(reply.id) ?? reply.status }

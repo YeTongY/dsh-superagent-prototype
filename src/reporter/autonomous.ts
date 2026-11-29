@@ -18,7 +18,7 @@ const reporterRunFields = {
     browser: z.boolean().default(false).describe('允许在受限的真实 GUI 中观察和交互。'),
   })
     .strict().prefault({}),
-  ticket_id: z.string().trim().min(1).max(200).optional().describe('仅当原请求已关联同项目执行工单时提供；服务端会校验其项目归属。'),
+  ticket_id: z.string().trim().max(200).nullish().describe('无关联工单时省略。非空 ID 必须指向同项目执行工单。'),
 }
 function validateReporterRunPermissions(request: { mode: 'simulation' | 'real-service' | 'browser' | 'both'; permissions: { simulation: boolean; read_only_service: boolean; browser: boolean } },
   context: z.RefinementCtx) {
@@ -137,7 +137,9 @@ export class ReporterAutonomousRuns {
 
   async start(input: unknown): Promise<ReporterAutonomousRunView> {
     if (!this.host.enabled) throw new ReporterAutonomousRunError(404, 'reporter_disabled', '自主 Reporter 未启用')
-    const request = ReporterAutonomousRunRequestSchema.parse(input)
+    const { ticket_id, ...fields } = ReporterAutonomousRunRequestSchema.parse(input)
+    // Omit empty IDs so all unbound requests produce the same digest, including for saved runs.
+    const request = { ...fields, ...(ticket_id ? { ticket_id } : {}) }
     const requestDigest = digest(request)
     const prior = [...this.records.values()].find(record => record.request.idempotency_key === request.idempotency_key)
     if (prior) {

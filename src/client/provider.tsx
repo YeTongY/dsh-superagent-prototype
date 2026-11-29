@@ -60,7 +60,12 @@ const messages = (t: T): ApiMessages => ({
     requestFailed: status => t('requestFailed', { status }),
   setup: problem => problem.values.output ? `${setupText(t, problem)}\n${problem.values.output}` : setupText(t, problem),
   // A refusal names a prompt part by its label.
-  user: ({ code, values }) => t(`userError.${code}`, values.part ? { ...values, part: valueLabel(t, 'promptPart', values.part) } : values),
+  user: ({ code, values }) => {
+    const roleValues = code === 'roleModelUnavailable' && values.role
+      ? { ...values, role: valueLabel(t, 'modelRole', values.role) } : values
+    return t(`userError.${code}`, roleValues.part
+      ? { ...roleValues, part: valueLabel(t, 'promptPart', roleValues.part) } : roleValues)
+  },
 })
 function Toast({ text, onDone, holdMs = 3000 }: { text: string; onDone: () => void; holdMs?: number }) {
   const done = useRef(onDone)

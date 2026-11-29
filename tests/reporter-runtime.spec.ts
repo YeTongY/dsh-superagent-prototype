@@ -7,9 +7,9 @@ import { join } from 'node:path'
 import { Store } from '../src/app/store.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { KV } from '../src/kv.ts'
-import { projectSourceId } from '../src/project-source.ts'
+import { projectSourceId, projectTrigger } from '../src/project-source.ts'
 import { gitlabKind } from '../src/sources/gitlab.ts'
-import { feishu, github, startRuntime, type Host } from './fixtures/host.ts'
+import { CHAT, feishu, github, startRuntime, type Host } from './fixtures/host.ts'
 import { createRuntimeReporterBrowserFactory, reporterScreenshotAttacher } from '../src/app/runtime.ts'
 import { reporterTools } from '../src/app/tools/reporter.ts'
 import { inject as runtimeInject } from '../src/index.ts'
@@ -125,6 +125,82 @@ it('keeps an active Reporter recoverable when Runtime shutdown cancels its DSH t
   const store = new Store(join(host.directory, 'orchestrator.sqlite'))
   try { expect(store.get(KV.reporter.runs(run.id))?.view).toMatchObject({ status: 'running', session_id: run.session_id }) }
   finally { store.close() }
+})
+
+it.each([
+  ['omitted', {}], ['empty', { ticket_id: '' }], ['null', { ticket_id: null }], ['whitespace', { ticket_id: ' \t\n ' }],
+] as const)('starts an unbound Reporter from a Feishu explicit Trigger with a %s ticket ID and reuses the run', async (_kind, fields) => {
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_ENABLED', '1')
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_TOKEN', 'a-test-capability-with-more-than-32-characters')
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_BROWSER', '1')
+  host = await startRuntime()
+  const { runtime } = host
+  const trigger = feishu('reporter-web-review', '@agent-bot 请审查管理页并汇报发现的问题。')
+  runtime.receive(trigger)
+  await runtime.idle()
+  expect(runtime.engine.candidate(trigger.id)).toMatchObject({ strength: 'explicit' })
+
+  const tool = host.tools.get(githubRouterId)?.get('orchestrator_reporter_start')
+  expect(tool).toMatchObject({ parameters: {
+    required: expect.not.arrayContaining(['ticket_id']),
+    properties: { ticket_id: { anyOf: expect.arrayContaining([{ type: 'string', maxLength: 200 }, { type: 'null' }]) } },
+  } })
+  const lookup = vi.spyOn(runtime.store.tickets, 'get')
+  const start = vi.spyOn(runtime.reporterRuns!, 'start')
+  const request = { trigger_id: trigger.id, goal: trigger.text, mode: 'browser', permissions: { browser: true } }
+  const started = await host.runTool(githubRouterId, 'orchestrator_reporter_start', { ...request, ...fields })
+  expect(started).toMatchObject({ started: true, trigger_id: trigger.id, project_source_id: 'github',
+    run_id: expect.stringMatching(/^auto-/), session_id: expect.stringMatching(/^reporter-auto-/) })
+  expect(start.mock.calls[0]?.[0]).not.toHaveProperty('ticket_id')
+  expect(host.restrictions.get(String(started.session_id))).toEqual([{ allow: [] }])
+  await expect(host.runTool(githubRouterId, 'orchestrator_reporter_start', request)).resolves.toEqual(started)
+  const stored = runtime.store.get(KV.reporter.runs(String(started.run_id)))
+  expect(stored?.request).not.toHaveProperty('ticket_id')
+  await expect(runtime.reporterRuns!.start({ ...stored?.request, ...fields }))
+    .resolves.toMatchObject({ id: started.run_id, session_id: started.session_id })
+  expect(lookup).not.toHaveBeenCalled()
+  expect(runtime.reporterRuns!.list()).toEqual([expect.objectContaining({ id: started.run_id })])
+  expect(runtime.reporterRuns!.list()[0]).not.toHaveProperty('ticket_id')
+})
+
+it('binds only a same-project ticket with a usable workspace when starting Reporter from Feishu', async () => {
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_ENABLED', '1')
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_TOKEN', 'a-test-capability-with-more-than-32-characters')
+  const repository = 'example-org/other-project'
+  const other = projectSourceId('github', 'github.com', repository)
+  host = await startRuntime(undefined, settings => ({ ...settings, sources: { ...settings.sources,
+    feishu: { enabled: true, config: { ...settings.sources.feishu!.config,
+      chats: [{ chatId: CHAT, projectSourceId: 'github', listen: 'all' }] } },
+    [other]: { kind: 'github', enabled: true, config: { ...settings.sources.github!.config, repository } },
+  }, policy: { ...settings.policy, sources: { ...settings.policy.sources, [other]: settings.policy.sources.github! } } }))
+  const { runtime } = host
+  const { ticket } = await host.acceptedTicket(feishu('reporter-local-ticket', '@agent-bot 请修复当前项目的问题。'))
+  const foreign = projectTrigger(github('40', '@agent-bot Fix the other project.'), other)
+  const review = feishu('reporter-bound-review', '@agent-bot 请审查当前项目的修复。')
+  runtime.receive(foreign)
+  runtime.receive(review)
+  await runtime.idle()
+  const foreignDecision = await host.route({ kind: 'accept', trigger_id: foreign.id, title: 'Fix the other project',
+    worktree_name: 'foreign-work', acknowledgement: 'I will fix the issue.' }, projectOrchestratorSessionId(other))
+  const foreignId = (foreignDecision.ticket as { ticket_id: string }).ticket_id
+  expect(runtime.store.tickets.get(foreignId)).toBeDefined()
+  expect(runtime.engine.candidate(review.id)).toMatchObject({ strength: 'explicit' })
+
+  const launch = (ticket_id: string) => host!.runTool(githubRouterId, 'orchestrator_reporter_start', {
+    trigger_id: review.id, goal: review.text, mode: 'real-service', permissions: { read_only_service: true }, ticket_id,
+  })
+  await expect(launch('missing-ticket')).rejects.toMatchObject({ code: 'unknownTicket' })
+  await expect(launch(foreignId)).rejects.toMatchObject({ code: 'unknownTicket' })
+  await expect(launch('x'.repeat(201))).rejects.toMatchObject({ name: 'ZodError' })
+  runtime.store.tickets.save({ ...ticket, execution: { ...ticket.execution!, directory: join(host.directory, 'missing-workspace') } })
+  await expect(launch(ticket.id)).rejects.toMatchObject({ code: 'ticket_project_mismatch' })
+  expect(runtime.reporterRuns!.list()).toEqual([])
+
+  runtime.store.tickets.save(ticket)
+  const started = await launch(ticket.id)
+  expect(runtime.reporterRuns!.get(String(started.run_id))).toMatchObject({ ticket_id: ticket.id, project_source_id: 'github' })
+  expect(runtime.store.get(KV.reporter.runs(String(started.run_id)))?.workspace).toBe(ticket.execution?.directory)
+  expect(host.restrictions.get(String(started.session_id))).toEqual([{ allow: ['read', 'read_image', 'glob', 'grep'] }])
 })
 
 it('routes an open-ended Feishu review to Reporter first and returns a real Worker result through existing Sessions', async () => {
@@ -455,6 +531,29 @@ it('projects a restored Reporter Session model from its actual DSH request heade
 
   await expect(host.runtime.sessions.ensureReporter(run.session_id, host.directory, 'Reporter with an existing DSH route'))
     .resolves.toEqual({ provider: 'persisted-provider', model: 'persisted-model', reasoningEffort: 'medium' })
+})
+
+it('uses the saved Reporter model for new runs and keeps the model of an existing Session', async () => {
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_ENABLED', '1')
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_TOKEN', 'a-test-capability-with-more-than-32-characters')
+  host = await startRuntime()
+  const { runtime } = host
+  const firstModel = { provider: 'reporter-route', model: 'reviewer', reasoningEffort: 'medium' }
+  const secondModel = { provider: 'next-route', model: 'next-reviewer' }
+  const save = async (reporter: typeof firstModel | typeof secondModel | null) => {
+    await runtime.settings.save('models', { orchestrator: null, worker: null, reporter }, runtime.store.blockRevision('models'), 'panel')
+  }
+  const start = (idempotency_key: string) => runtime.reporterRuns!.start({ idempotency_key, goal: '核对模型配置',
+    project_source_id: 'github', mode: 'simulation', permissions: { simulation: true } })
+  await save(firstModel)
+  const first = await start('configured-reporter')
+  expect(first.model).toEqual(firstModel)
+  await save(secondModel)
+  await expect(runtime.sessions.ensureReporter(first.session_id, host.directory, '现有报告者')).resolves.toEqual(firstModel)
+  expect((await start('updated-reporter')).model).toEqual(secondModel)
+  await save(null)
+  expect((await start('default-reporter')).model).toEqual({ provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' })
+  expect(host.controller.selectModel).not.toHaveBeenCalled()
 })
 
 it('routes a listed user stop action on an active thread through the real Engine', async () => {

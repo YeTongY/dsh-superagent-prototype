@@ -69,13 +69,12 @@ function SwitchRow({ label, hint, checked,
   </div>
 }
 type RoleModel = Settings['eval']['model']
-export function ModelField({ id, value, onChange }: { id: string; value: RoleModel; onChange: (next: RoleModel) => void }) {
-  const { t, call } = usePanel()
-  const [catalog, setCatalog] = useState<ApiResponse<'GET models'>>()
-  const [error, setError] = useState<string>()
+export function ModelField({ id, value, onChange, catalog }: {
+  id: string; value: RoleModel; onChange: (next: RoleModel) => void; catalog?: ApiResponse<'GET models'> | undefined
+}) {
+  const { t } = usePanel()
   const [custom, setCustom] = useState(() => value !== null)
   const [manual, setManual] = useState(false)
-  useEffect(() => { call('GET models').then(setCatalog, failure => setError(errorText(failure))) }, [call])
   useEffect(() => { if (value !== null) setCustom(true) }, [value])
   const current = { provider: value?.provider ?? '', model: value?.model ?? '', effort: value?.reasoningEffort ?? '' }
   const set = (next: Partial<typeof current>) => {
@@ -90,7 +89,6 @@ export function ModelField({ id, value, onChange }: { id: string; value: RoleMod
   const unknownValue = !!(current.provider.trim() && !group) || !!(current.model.trim() && group && !modelEntry)
     || !!(current.effort.trim() && modelEntry && !efforts.some(item => item.id === current.effort.trim()))
   const useManual = manual || !groups.length || unknownValue
-  const fallback = catalog?.default
   const input = (name: keyof typeof current, label: string, placeholder: string) => <Field label={label}>
     <Input list={`${id}-${name}s`} spellCheck={false} placeholder={placeholder} value={current[name]}
       onChange={event => set({ [name]: event.target.value })} />
@@ -112,9 +110,6 @@ export function ModelField({ id, value, onChange }: { id: string; value: RoleMod
         {t(useManual ? 'modelUseList' : 'modelCustomInput')}
       </Button>}
     </div>
-    <Hint>{fallback ? t('defaultModel', { model: `${fallback.provider} / ${fallback.model}${fallback.reasoningEffort
-      ? ` · ${fallback.reasoningEffort}` : ''}` }) : t('defaultModelUnavailable')}</Hint>
-    {error && <p className="dt-error">{t('modelCatalogError', { error })}</p>}
     {custom && (useManual ? <div className="dt-grid3">
       {input('provider', t('modelProvider'), t('modelInherit'))}{input('model', t('modelName'), t('modelInherit'))}{input('effort',
         t('modelEffort'), t('modelEffortDefault'))}

@@ -161,7 +161,7 @@ Reporter 生成的 Trigger 使用目标 ProjectSource 作为 source 和 Actor so
 }
 ```
 
-`mode` 可选 `simulation`、`real-service`、`browser` 或 `both`（仿真与只读接口）。每种能力还必须在 `permissions` 中显式开启，未声明的权限默认关闭。截图 GUI 需要同时在运行请求中授权 `browser`，并在部署中启用浏览器驱动和 DSH 登录连接；源码需要绑定同项目 `ticket_id` 才能打开执行者工作区。Reporter 使用 DSH 当前默认模型与 DSH 原生会话生命周期；仅当精确模型路由声明支持时才优先使用 `xhigh`，否则沿用该路由已选或默认的推理等级。产品不另建模型循环、调用/Token/实验预算、无进展提醒或运行截止时间。显式取消、Runtime 关闭以及 DSH/模型/工具真实错误仍按各自生命周期结束。
+`mode` 可选 `simulation`、`real-service`、`browser` 或 `both`（仿真与只读接口）。每种能力还必须在 `permissions` 中显式开启，未声明的权限默认关闭。截图 GUI 需要同时在运行请求中授权 `browser`，并在部署中启用浏览器驱动和 DSH 登录连接；源码需要绑定同项目 `ticket_id` 才能打开执行者工作区。新建 Reporter 会话使用「设置 → 模型」中的报告者模型。跟随 DSH 默认时，仅在精确模型路由声明支持时优先使用 `xhigh`，其余情形沿用该路由已选或默认的推理等级。恢复会话沿用该会话的模型。产品不另建模型循环、调用/Token/实验预算、无进展提醒或运行截止时间。显式取消、Runtime 关闭以及 DSH/模型/工具真实错误仍按各自生命周期结束。
 
 仿真动作经现有 LocalReporter、Runtime 和 Engine；每条动作都等待真实 Superagent 目标响应，不能伪造回复。开启仿真权限时，Reporter 可按需读取当前运行公开的 Persona、允许 Actor、已有对话和下一序号；该工具绑定当前 DSH Session 所属场景，不接受模型传入场景 ID，也不返回隐藏 Oracle。只读服务能力访问固定枚举管理接口。浏览器能力使用受限 Playwright Chromium 操作本地管理页面：快照覆盖顶栏、主区与 `document.body` Portal 弹窗/提示，返回 `@ref` 句柄、增量 `snapshot_diff` 与增量 DevTools 遥测（JS 异常、控制台错误、同源 `/orchestrator/api/*` 状态码与错误体、布局溢出、焦点与无弹窗滚动锁死告警）；支持语义/`@ref` 交互、`select`/`hover`/`switch`/`spinbutton`/方向键、`wait`、`evaluate`、`batch` 以及沙盒内的 `reporter_browser_run_probe`（支持 `fresh_page: true` 隔离探测页、`audit()` 一键布局/裁切/焦点/滚动锁体检、`page.waitForResponse`、完整常用 `Locator` 与支持 glob/`RegExp`/函数的双风格同源 `/orchestrator/api/*` `page.route` 故障注入，并在运行期出错时保留此前采集的日志与遥测）。Reporter 必须实际查看模型收到的截图图像，并像真实用户一样与页面交互；只读 HTTP 结果和可访问性文本只能辅助定位，不能代替视觉观察和真实 GUI 操作。
 

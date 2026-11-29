@@ -10,7 +10,7 @@ import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
-import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
+import { AcknowledgementSchema, optionalToolId, readTool, tool, type Tool } from './tool.ts'
 
 export interface ExecutorToolsHost {
   readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
@@ -83,11 +83,11 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       schema: z.object({
         state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
         summary: z.string().min(1),
-        human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
-        question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
+        human_action: z.string().trim().max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
+        question_for_trigger_id: z.string().nullish().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
         pr_number: z.number().int().positive().nullish().describe(`The ticket's ${gitlab ? 'MR' : 'PR'}: its source request, or one by ${source.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
         mr_iid: z.number().int().positive().nullish().describe('GitLab only: the project-local Merge Request IID; use this or pr_number, never both.'),
-        reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
+        reply_to_trigger_id: z.string().nullish().describe('The explicit human question this report answers; never for ordinary progress.'),
       }).strict(),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
@@ -96,13 +96,15 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         const number = args.mr_iid ?? args.pr_number
         const pull = number != null && !gitlab ? await readPull(source, number, signal) : undefined
         const mr = number != null && gitlab ? await readGitlabMergeRequest(source.commands.withSignal(signal), number) : undefined
+        const question = args.human_action === '' ? undefined : args.human_action
+        const askedBy = optionalToolId(args.question_for_trigger_id)
+        const answers = optionalToolId(args.reply_to_trigger_id)
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
           const refused = pull ? claimPull(source, ticketId, pull) : mr ? claimGitlabMergeRequest(source, ticketId, mr) : undefined
           if (refused) throw new Error(refused)
-          const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
-            ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
-            ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
+          const report = { state: args.state, summary: args.summary, ...(question !== undefined ? { question } : {}),
+            ...(askedBy ? { askedBy } : {}), ...(answers ? { answers } : {}) }
           const updated = host.engine.report(ticketId, report)
           const relay = reportRelay(updated, report)
           if (relay) host.sessions.relay(relay.id, relay.text)

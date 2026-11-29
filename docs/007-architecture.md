@@ -354,7 +354,7 @@ Policy 版本变更时，会计算 `policyEffects`，记录已收到通知的 Ti
 | `src/app/project-scope.ts` | 项目归属解析，供编排工具、资源视图和候选卡片使用。 |
 | `src/app/delivery.ts` | `AgentDelivery`：确保每个 request ID 对 DeepSeek Harness Agent 只投递一次消息，即使 Session 已恢复也保持此规则。 |
 | `src/app/retry-health.ts` | `RetryHealth`：追踪哪些 Session 正等待模型预算重试，为 `models` 健康状态项提供信息。 |
-| `src/app/role-models.ts` | 解析 Eval 和 Executor 模型，并为新 Session 设置其角色对应的模型。 |
+| `src/app/role-models.ts` | 校验角色模型，绑定编排会话的请求路由，并为新建的执行者和报告者会话初始化模型。 |
 | `src/app/assessment.ts` | MasterAssessor、assessment schema 以及 `orchestrator_eval` 回答的窗口。 |
 | `src/app/execution-environment.ts` | 执行环境：环境变量、Ticket 值、目录根路径以及 Prompt 部分的行；`src/app/prompts.ts` 会将这些内容填入模板。 |
 | `src/app/source-context.ts` | `sourceContextOf`：为每种 Source kind 构建 `SourceContext`。 |
@@ -406,6 +406,7 @@ Policy 版本变更时，会计算 `policyEffects`，记录已收到通知的 Ti
 | `src/client/source.tsx`、`trigger.tsx`、`eval.tsx`、`execution.tsx` | 每个阶段对应一个文件：展示该阶段状态及其设置（如有）。 |
 | `src/client/thread.tsx`、`ticket.tsx` | 记录详情页：Thread 页面展示时间线，Ticket 页面展示授权、Input 和 Assignment。 |
 | `src/client/settings.tsx` | Settings 标签页：设置分组导航和当前显示的分组。 |
+| `src/client/models.tsx` | 在同一表单中查看并保存编排者、执行者和报告者的模型。 |
 | `src/client/settings-kit.tsx` | 设置 block 的构建组件：各阶段分组共用的设置、`useBlockDraft`、字段（包括 Source kind 的字段）和保存历史。 |
 | `src/client/prompts.tsx` | Prompt 设置：页面持有读取的视图，编辑器持有草稿；Edit、Full prompt 和 History 标签页根据这些状态渲染。内置部分的编辑器会显示已变更的默认值，并可保留或移除 override。 |
 | `src/client/prompt-config.ts` | 以纯函数形式处理 Prompt 配置：按区段划分的团队配置、Skill 名称、内置部分（`part/<key>`，含 `withOverride`）、Prompt 视图显示的部分标题，以及完整 Prompt 的逐行差异。 |
@@ -458,7 +459,7 @@ GitHub、GitLab 与 Feishu Source 分别从 `./github-watch`、`./gitlab-watch` 
 | `tests/followups.spec.ts` | 用户在 Ticket Thread 上发送后续消息：发送给主 Session 的通知、处理该消息的工具、突发消息的处理成本；Worker 的退回和上下文跟随，以及主 Session 的备注。 |
 | `tests/health.spec.ts` | 每个组件都有独立健康状态项，并由该组件下一次成功操作清除。 |
 | `tests/delivery.spec.ts` | `AgentDelivery` |
-| `tests/retry-health.spec.ts`、`tests/role-models.spec.ts` | 模型预算重试，以及两个角色使用的模型。 |
+| `tests/retry-health.spec.ts`、`tests/role-models.spec.ts` | 模型预算重试、会话模型初始化及编排请求组装时的模型选择。 |
 | `tests/runtime.spec.ts` | 在模拟 DeepSeek Harness 宿主上，通过工具和 HTTP 验证整个应用。 |
 | `tests/tools.spec.ts` | Session 工具：各角色通过 `orchestrator_read` 读取的内容，以及其他主 Session 工具的格式与校验。 |
 | `tests/runtime-concurrency.spec.ts` | 并发工作：pass 运行期间收到 Trigger，以及 delivery 和 launch 期间发生变化的 Ticket。 |
