@@ -2,6 +2,7 @@
 import { z } from 'zod'
 import type { LocalReporter } from '../../reporter/local-reporter.ts'
 import { ReporterBrowserActionSchema } from '../../reporter/browser.ts'
+import { ReporterBrowserProbeSchema } from '../../reporter/browser-probe.ts'
 import type { ReporterAutonomousRuns, ReporterSessionContext } from '../../reporter/autonomous.ts'
 import { ReporterActionSchema, ReporterFindingSchema } from '../../reporter/protocol.ts'
 import { tool, type Tool } from './tool.ts'
@@ -69,15 +70,21 @@ export function reporterTools(host: ReporterToolsHost, sessionId: string, contex
   if (request.permissions.browser) {
     tools.push(tool({
       name: 'reporter_browser_observe',
-      description: '打开受保护的本地 Superagent 管理页，返回控件观察和当前视口截图图像附件。只有当前 DSH 模型路由明确支持图像且附件已保存时才会附图；否则查看结果中的 screenshot 状态，并且不要声称看过截图。',
+      description: '打开或观察本地 Superagent 管理页（含顶栏、主区与 Portal 弹窗/提示），返回带 `@ref` 的交互控件列表、无障碍快照、增量 diff、增量 DevTools 遥测（JS 异常原文、控制台错误、同源 API 状态码与错误体、横向溢出/裁切/弹窗焦点告警）和视口截图。只有当前模型路由支持图像且附件已保存时才会附图。',
       schema: z.object({}).strict(),
       execute: async (_args, signal) => (await host.runs.browserDriver(sessionId, signal)).observe(signal),
     }))
     tools.push(tool({
       name: 'reporter_browser_act',
-      description: '在本地 Superagent 面板执行一个受限的真实 GUI 动作，然后返回新视口截图附件和控件观察。可用截图坐标、滚动、调整视口、精确控件操作或恢复 Superagent 面板；坐标必须来自刚收到的截图并位于可见产品内容区。不能导航到任意 URL、运行脚本、提交设置或触发写操作。',
+      description: '在本地 Superagent 面板执行单步或最多 15 步的批量 GUI 动作并返回最新观察与增量遥测。支持按 `@ref` 或语义控件执行 click（含 button/tab/switch/checkbox/link）、fill（含 spinbutton）、select、hover、press（含 ArrowLeft/ArrowRight/Tab/Escape 等）、wait、页内 evaluate（JavaScript 表达式或函数）、坐标 click_at/scroll 与 set_viewport。跨页面切换的 batch 中请用语义定位或 wait。不能导航到外站或访问 /orchestrator/reporter/。',
       schema: z.object({ action: ReporterBrowserActionSchema }).strict(),
       execute: async (args, signal) => (await host.runs.browserDriver(sessionId, signal)).act(args.action, signal),
+    }))
+    tools.push(tool({
+      name: 'reporter_browser_run_probe',
+      description: '在受限沙盒中运行面向管理页的 Playwright 异步探测脚本（注入同源受控 `page`、`sleep`、`audit`、`log`、`telemetry`），用于一次循环遍历列表多行、所有开关/下拉框、表单校验保存闭环与多视口布局检测；支持 `fresh_page: true` 在当前认证上下文的新隔离页运行以避免前序弹窗/遮罩污染，提供 `audit()` 一键检查视口溢出/控件裁切/Portal 越界/弹窗焦点/无弹窗滚动锁死（`scroll_lock_warning`）、完整 `locator` 查询与状态检查（`all`/`isChecked`/`getByTitle`/`evaluate` 等）、`page.waitForResponse`、`page.unroute()`，以及 `page.route` 支持 glob/`RegExp`/函数与双风格回调（声明式 `{ method, pathname }` 或 Playwright 原生 `route.request().method()` + `route.fulfill()`）对 `/orchestrator/api/*` 注入延迟和 400/500 故障；脚本运行期报错时仍保留已采集日志与遥测。严禁访问宿主机对象或外站。',
+      schema: ReporterBrowserProbeSchema,
+      execute: async (args, signal) => (await host.runs.browserDriver(sessionId, signal)).runProbe(args, signal),
     }))
   }
 

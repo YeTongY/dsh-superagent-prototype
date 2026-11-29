@@ -306,7 +306,8 @@ Policy 版本变更时，会计算 `policyEffects`，记录已收到通知的 Ti
 | `src/reporter/protocol.ts` | 严格场景与动作协议、隐藏 Oracle 和运行时快照类型 |
 | `src/reporter/local-reporter.ts` | 输入日志、幂等恢复、本地输出、checkpoint、Oracle 和无模型回放 |
 | `src/reporter/autonomous.ts` | 原生 DSH Reporter Session 的轻量运行投影与生命周期入口 |
-| `src/reporter/browser.ts` | 受限的 loopback 管理页浏览器观察与语义动作 |
+| `src/reporter/browser.ts` | 面向管理页的全容器 `@ref`、Portal 观察、增量遥测与语义/批量浏览器驱动 |
+| `src/reporter/browser-probe.ts` | 无宿主机权限沙盒内的受限 Playwright 探索与故障注入探测执行器 |
 | `src/app/tools/reporter.ts` | Reporter Session 可用的本地仿真、只读探测、候选与报告工具 |
 | `src/client/reporter-status.tsx` | 展示摘要、完整报告与原生 Reporter Session 入口 |
 | `src/reporter/script.ts` | 不调用模型的多角色场景脚本驱动器 |
