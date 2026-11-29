@@ -12,7 +12,7 @@ usePanel()
 it('keeps a person\'s own value where another save changed the same setting, and says so', async () => {
   await mount()
   await click(zh['tab.execution'])
-  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  await click(find(zh['openSettingsBtn.execution'], '.dt-status-head button'))
   await type(field<HTMLInputElement>(zh.maxWorkers), '6')
   server.settings = { ...server.settings, executor: { ...server.settings.executor, maxWorkers: 4 } }
   server.revisions.executor = 1
@@ -26,23 +26,23 @@ it('keeps a person\'s own value where another save changed the same setting, and
 it('saves the Eval block on the Policy settings and the Executor with its execution environment on the Execution settings, each against its own revision', async () => {
   await mount()
   await click(zh['tab.eval'])
-  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  await click(find(zh['openSettingsBtn.eval'], '.dt-status-head button'))
   await click(zh['mode.auto'])
   await type(field<HTMLInputElement>(zh.evalTimeout), '180')
   await click(zh.save)
   expect(server.settings.eval).toEqual({ mode: 'auto', timeoutSeconds: 180, model: null })
-  await click(find(zh['promptPart.runtime/work'], '.dt-settings-link'))
+  await click(find(zh['settingsGroup.execution'], '.dt-settings-link'))
   await type(field<HTMLInputElement>(zh.maxWorkers), '5')
   // An empty root uses the default directory, which the field names instead of looking set.
-  expect(field<HTMLInputElement>(zh.executionDirectory).closest('.dt-field')!.querySelector('small')?.textContent).toBe('留空时用 /srv/dsh-superagent/work')
+  expect(field<HTMLInputElement>(zh.executionDirectory).closest('.dt-field')!.querySelector('small')?.textContent).toBe('留空时使用默认目录：/srv/dsh-superagent/work')
   await type(field<HTMLInputElement>(zh.executionDirectory), '/srv/work')
   // A variable picked from the list goes where the caret is in the prepare command.
   const prepare = field<HTMLTextAreaElement>(zh.prepareCommand)
   await type(prepare, 'git worktree add ')
   prepare.setSelectionRange(17, 17)
-  await click('可用的环境变量 3')
+  await click(`${zh.environmentVariables} 3`)
   expect(all('.dt-table tbody tr').map(row => row.textContent)).toEqual(['DSH_SUPERAGENT_DIR工单的执行目录执行器', 'DSH_SUPERAGENT_NAME工单短名执行器',
-    'DSH_SUPERAGENT_GITHUB_REPOSITORY仓库GitHub · 已关闭'])
+    'DSH_SUPERAGENT_GITHUB_REPOSITORY仓库GitHub · 已停用'])
   await click('DSH_SUPERAGENT_DIR')
   expect(field<HTMLTextAreaElement>(zh.prepareCommand).value).toBe('git worktree add "$DSH_SUPERAGENT_DIR"')
   await type(field<HTMLInputElement>(zh.blockedCommands), 'gh-personal  gh.other')
@@ -53,20 +53,29 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
     'settings/executor'])
 })
 
-it('saves all three role models together and shares one model catalog request', async () => {
+it('saves three role models together using list and manual controls with one catalog request', async () => {
   await mount()
   await click(tab(zh['tab.settings']))
   await click(find(zh['settingsGroup.models'], '.dt-settings-link'))
   expect(all('.dt-model')).toHaveLength(3)
   expect(server.requests.filter(request => request.method === 'GET' && request.path === 'models')).toHaveLength(1)
 
-  const [orchestratorProvider, orchestratorModel, orchestratorEffort, workerProvider, workerModel, workerEffort,
-    reporterProvider, reporterModel, reporterEffort] = all('.dt-model input') as HTMLInputElement[]
-  await type(orchestratorProvider!, 'orchestrator-provider'); await type(orchestratorModel!, 'orchestrator-model')
-  await type(orchestratorEffort!, 'medium')
-  await type(workerProvider!, 'worker-provider'); await type(workerModel!, 'worker-model'); await type(workerEffort!, 'high')
+  for (const control of all('.dt-model [role="tab"]').filter(button => button.textContent === zh.modelModeCustom)) await click(control)
+  const [workerProvider, workerModel, workerEffort] = all('.dt-model:has(#dt-model-worker-providers) select') as HTMLSelectElement[]
+  expect(workerProvider?.value).toBe('worker-provider')
+  expect(workerModel?.value).toBe('worker-model')
+  await type(workerEffort!, 'high')
   expect([...document.querySelectorAll('#dt-model-worker-efforts option')].map(option => option.getAttribute('value'))).toEqual(['high'])
-  await type(reporterProvider!, 'reporter-provider'); await type(reporterModel!, 'reporter-model'); await type(reporterEffort!, 'low')
+  const manualControls = all('.dt-model button').filter(button => button.textContent === zh.modelCustomInput)
+  await click(manualControls[0]!)
+  await click(manualControls[2]!)
+  const [orchestratorProvider, orchestratorModel, orchestratorEffort, reporterProvider, reporterModel, reporterEffort] = all('.dt-model input') as HTMLInputElement[]
+  await type(orchestratorProvider!, 'orchestrator-provider')
+  await type(orchestratorModel!, 'orchestrator-model')
+  await type(orchestratorEffort!, 'medium')
+  await type(reporterProvider!, 'reporter-provider')
+  await type(reporterModel!, 'reporter-model')
+  await type(reporterEffort!, 'low')
   await click(zh.save)
 
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/models'])
@@ -93,9 +102,12 @@ it('localizes a model settings error with the translated role name', async () =>
   await mount()
   await click(tab(zh['tab.settings']))
   await click(find(zh['settingsGroup.models'], '.dt-settings-link'))
+  const reporter = '.dt-model:has(#dt-model-reporter-providers)'
+  await click(find(zh.modelModeCustom, `${reporter} [role="tab"]`))
+  await click(find(zh.modelCustomInput, `${reporter} button`))
   const inputs = all('.dt-model input') as HTMLInputElement[]
-  await type(inputs[6]!, 'unavailable-provider')
-  await type(inputs[7]!, 'reporter-model')
+  await type(inputs[0]!, 'unavailable-provider')
+  await type(inputs[1]!, 'reporter-model')
   await click(zh.save)
   expect(document.querySelector('.dt-savebar [role="alert"]')?.textContent)
     .toBe('报告者模型不可用：provider route not found')
@@ -108,17 +120,17 @@ it('loads configuration history on demand with localized changes, Source field l
       part: true }, { code: 'sourceField', source: 'feishu', field: 'syncChat', from: '', to: 'oc_team', part: true }] }] }
   await mount()
   await click(zh['tab.eval'])
-  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  await click(find(zh['openSettingsBtn.eval'], '.dt-status-head button'))
   expect(server.requests.some(request => request.path === 'policy/history')).toBe(false)
   await click(zh.configHistory)
-  for (const expected of ['第 3 次保存 · 从群同步', '生成策略版本 abcdef12', '接单模式：关闭 → 仅观察', '飞书 · 能发起工作的飞书用户 新增：Bob', '飞书 · 同步来源群：未设置 → oc_team',
-    '因策略变更通知了 1 个进行中的工单：修复回归']) expect(text()).toContain(expected)
+  for (const expected of ['第 3 次保存 · 同步群成员', '生成策略版本 abcdef12', '自动接单模式：关闭（仅明确指令） → 仅观察（分析不接单）', '飞书 · 允许直接派活的飞书用户 新增：Bob', '飞书 · 自动同步群成员：未设置 → oc_team',
+    '策略变更已通知 1 个进行中的工单：修复回归']) expect(text()).toContain(expected)
 })
 
 it('shows save and discard only while a settings block has edits, at the end of that block', async () => {
   await mount()
   await click(zh['tab.execution'])
-  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  await click(find(zh['openSettingsBtn.execution'], '.dt-status-head button'))
   expect(all('.dt-savebar')).toHaveLength(0)
   await type(field<HTMLInputElement>(zh.maxWorkers), '6')
   expect(all('.dt-savebar')).toHaveLength(1)
@@ -140,13 +152,13 @@ it('shows save and discard only while a settings block has edits, at the end of 
   await click(save)
   expect(all('.dt-savebar')).toHaveLength(0)
   expect(document.activeElement).toBe(workers.form)
-  await click(find(zh['term.source'], '.dt-settings-link'))
+  await click(find(zh['settingsGroup.source'], '.dt-settings-link'))
   expect(all('.dt-savebar')).toHaveLength(0)
   const github = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent === 'GitHub')!
-  await type(field<HTMLInputElement>('智能体的 GitHub CLI'), 'gh-other')
+  await type(field<HTMLInputElement>('GitHub CLI 路径'), 'gh-other')
   expect(github.lastElementChild!.classList.contains('dt-savebar')).toBe(true)
   // The agent CLI is read by setup, so the bar warns that saving restarts dsh-superagent and interrupts running work.
-  expect(github.lastElementChild!.textContent).toContain('2 个进行中的派工会中断')
+  expect(github.lastElementChild!.textContent).toContain('当前 2 个正在执行的工单会暂停')
 })
 
 it('gives the focus back to the field that had it once a block\'s save ends', async () => {
@@ -165,24 +177,29 @@ it('gives the focus back to the field that had it once a block\'s save ends', as
   expect(document.activeElement).toBe(input)
 })
 
-it('lists the settings groups stages first, opens each stage\'s group from its status, and returns to the last group opened',
+it('lists the settings groups grouped by scope, opens each stage\'s group from its status, and returns to the last group opened',
   async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '模型', '评估', '执行', '提示词', '部署'])
-  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
-  for (const [tab, group] of [['来源', '来源'], ['评估', '评估'], ['执行', '执行']] as const) {
-    await click(find(tab, '[role="tab"]'))
-    await click(find(zh['tab.settings'], '.dt-status-head button'))
+  expect(all('.dt-settings-section').map(section => section.textContent)).toEqual([zh['settingsSection.scoped'], zh['settingsSection.global']])
+  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual([
+    zh['settingsGroup.source'], zh['settingsGroup.models'], zh['settingsGroup.eval'], zh['settingsGroup.execution'], zh['settingsGroup.prompts'], zh['settingsGroup.deployment'],
+  ])
+  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.source'])
+  for (const [statusTab, btn, group] of [['接入状态', zh['openSettingsBtn.source'], zh['settingsGroup.source']],
+    ['接单记录', zh['openSettingsBtn.eval'], zh['settingsGroup.eval']],
+    ['工单', zh['openSettingsBtn.execution'], zh['settingsGroup.execution']]] as const) {
+    await click(find(statusTab, '[role="tab"]'))
+    await click(find(btn, '.dt-status-head button'))
     expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(group)
   }
   // The Trigger stage has no settings, so its status offers none.
   await click(tab(zh['tab.trigger']))
   expect(all('.dt-status-head button').map(button => button.textContent)).not.toContain(zh['tab.settings'])
   await click(tab(zh['tab.settings']))
-  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['promptPart.runtime/work'])
+  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.execution'])
   await click(tab(zh['tab.trigger']))
   await remount()
   await click(tab(zh['tab.settings']))
-  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['promptPart.runtime/work'])
+  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.execution'])
 })

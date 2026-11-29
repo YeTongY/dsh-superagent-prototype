@@ -12,6 +12,9 @@
 - [**Inspect AI**](https://github.com/UKGovernmentBEIS/inspect_ai)：借鉴每个样本有稳定身份、轨迹和评分边界的做法。本项目使用自己的 JSONL 记录和现有 Runtime，不引入另一套评估框架。
 - [**OpenART**](https://github.com/AI45Lab/OpenART)：借鉴隐藏 Oracle、checkpoint 和禁止副作用断言。固定场景与目标 Superagent 看不到 Oracle；Oracle 由本地结构化证据独立计算。
 - [**GitLab QA**](https://github.com/gitlab-org/gitlab-qa)：借鉴真实平台测试保持少量、可调试、可复现的做法。Reporter 的本地结果不冒充平台通过。
+- [**Playwright MCP**](https://github.com/microsoft/playwright-mcp) 与 [**agent-browser**](https://github.com/vercel-labs/agent-browser)：借鉴全产品域无障碍快照与短暂 `@ref` 句柄交互机制，避免列表多行同名按钮卡死。
+- [**Chrome DevTools MCP**](https://github.com/ChromeDevTools/chrome-devtools-mcp)、[**gstack**](https://github.com/garrytan/gstack) 与 [**GUITester**](https://arxiv.org/abs/2506.03846)：借鉴每步自动附带增量 `snapshot_diff`、JS 异常原文、HTTP 状态码/错误体及视口溢出/裁切/弹窗焦点自动告警。
+- **Playwright Test Agents**：借鉴探索后编写受控探测脚本批量遍历多行、开关、多视口与故障注入的思路；本仓库通过无宿主机能力的 `node:vm` 沙盒提供 `reporter_browser_run_probe`，不开放宿主机 Shell 或文件写入。
 
 这里复用的是边界和验证原则，不复制这些项目的代码或目录结构。真实 GitLab 访问继续由宿主安装的 `glab` 和宿主 VPN 提供；本地 Reporter 不接触平台 Token，也不管理 VPN。
 
@@ -158,9 +161,9 @@ Reporter 生成的 Trigger 使用目标 ProjectSource 作为 source 和 Actor so
 }
 ```
 
-`mode` 可选 `simulation`、`real-service`、`browser` 或 `both`（仿真与只读接口）。每种能力还必须在 `permissions` 中显式开启，未声明的权限默认关闭。截图 GUI 需要同时在运行请求中授权 `browser`，并在部署中启用浏览器驱动和 DSH 登录连接；源码需要绑定同项目 `ticket_id` 才能打开执行者工作区。Reporter 使用 DSH 当前默认模型与 DSH 原生会话生命周期；仅当精确模型路由声明支持时才优先使用 `xhigh`，否则沿用该路由已选或默认的推理等级。产品不另建模型循环、调用/Token/实验预算、无进展提醒或运行截止时间。显式取消、Runtime 关闭以及 DSH/模型/工具真实错误仍按各自生命周期结束。
+`mode` 可选 `simulation`、`real-service`、`browser` 或 `both`（仿真与只读接口）。每种能力还必须在 `permissions` 中显式开启，未声明的权限默认关闭。截图 GUI 需要同时在运行请求中授权 `browser`，并在部署中启用浏览器驱动和 DSH 登录连接；源码需要绑定同项目 `ticket_id` 才能打开执行者工作区。新建 Reporter 会话使用「设置 → 模型」中的报告者模型。跟随 DSH 默认时，仅在精确模型路由声明支持时优先使用 `xhigh`，其余情形沿用该路由已选或默认的推理等级。恢复会话沿用该会话的模型。产品不另建模型循环、调用/Token/实验预算、无进展提醒或运行截止时间。显式取消、Runtime 关闭以及 DSH/模型/工具真实错误仍按各自生命周期结束。
 
-仿真动作经现有 LocalReporter、Runtime 和 Engine；每条动作都等待真实 Superagent 目标响应，不能伪造回复。开启仿真权限时，Reporter 可按需读取当前运行公开的 Persona、允许 Actor、已有对话和下一序号；该工具绑定当前 DSH Session 所属场景，不接受模型传入场景 ID，也不返回隐藏 Oracle。只读服务能力访问固定枚举管理接口。浏览器能力使用受限 Playwright Chromium 操作本地管理页面；Reporter 必须实际查看模型收到的截图图像，并像真实用户一样与页面交互。只读 HTTP 结果和可访问性文本只能辅助定位，不能代替视觉观察和真实 GUI 操作。
+仿真动作经现有 LocalReporter、Runtime 和 Engine；每条动作都等待真实 Superagent 目标响应，不能伪造回复。开启仿真权限时，Reporter 可按需读取当前运行公开的 Persona、允许 Actor、已有对话和下一序号；该工具绑定当前 DSH Session 所属场景，不接受模型传入场景 ID，也不返回隐藏 Oracle。只读服务能力访问固定枚举管理接口。浏览器能力使用受限 Playwright Chromium 操作本地管理页面：快照覆盖顶栏、主区与 `document.body` Portal 弹窗/提示，返回 `@ref` 句柄、增量 `snapshot_diff` 与增量 DevTools 遥测（JS 异常、控制台错误、同源 `/orchestrator/api/*` 状态码与错误体、布局溢出、焦点与无弹窗滚动锁死告警）；支持语义/`@ref` 交互、`select`/`hover`/`switch`/`spinbutton`/方向键、`wait`、`evaluate`、`batch` 以及沙盒内的 `reporter_browser_run_probe`（支持 `fresh_page: true` 隔离探测页、`audit()` 一键布局/裁切/焦点/滚动锁体检、`page.waitForResponse`、完整常用 `Locator` 与支持 glob/`RegExp`/函数的双风格同源 `/orchestrator/api/*` `page.route` 故障注入，并在运行期出错时保留此前采集的日志与遥测）。Reporter 必须实际查看模型收到的截图图像，并像真实用户一样与页面交互；只读 HTTP 结果和可访问性文本只能辅助定位，不能代替视觉观察和真实 GUI 操作。
 
 每次 Reporter 运行有一个真实、可恢复、可从 DSH 会话目录打开的 Session。superagent 页面只保留会话 ID、状态和报告投影；Session 历史、工具轮次、Inbox、用量与渲染由 DSH 持有。
 
@@ -172,7 +175,7 @@ Reporter 发现候选或需要澄清时调用 `reporter_candidate`，本地 rela
 
 启用 Reporter 不会自动启动测试或产生模型调用。DSH Runtime 重启时，Reporter 复用同一 Session ID 和既有会话历史；长时间无输出不会产生 Reporter 专用提醒或自动停止。管理页状态来自 DSH Agent 与 Reporter 已提交的报告投影。
 
-浏览器登录由运行时通过 DSH 官方 Connection 服务取得临时登录地址，驱动在浏览器内部交换 Cookie；认证地址、Cookie、Reporter capability 和模型密钥不进入模型或轨迹。页面驱动限制到同一 loopback 服务，禁止外站与文件传输。该约束不替代 Worker 的操作系统隔离，仿真导致的 Worker 行为仍遵守前文的独立测试环境边界。
+浏览器登录由运行时通过 DSH 官方 Connection 服务取得临时登录地址，驱动在浏览器内部交换 Cookie；认证地址、Cookie、Reporter capability 和模型密钥不进入模型或轨迹。页面驱动严格限制到同一 loopback 服务，拦截所有外站请求、文件传输、`/orchestrator/reporter/*` 及非白名单 DSH 宿主写 RPC；默认在隔离测试实例中放行同源 `/orchestrator/api/*` 业务写请求以支持表单校验与设置保存闭环，探针脚本运行在禁用 `process`/`require`/`fs`/网络逃逸的 `node:vm` 沙盒内。该约束不替代 Worker 的操作系统隔离，仿真导致的 Worker 行为仍遵守前文的独立测试环境边界。
 
 ## Oracle 与结果含义
 

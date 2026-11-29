@@ -6,15 +6,17 @@ import type { ContentBlock, MessageId } from '@deepseek-ai/dsh-llm'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
+import { realpathSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
-import type { Variable } from './execution-environment.ts'
+import { executionRoot, type Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
 import { bindOrchestratorModel, initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
@@ -58,6 +60,14 @@ export interface SessionsHost {
   reporter?(sessionId: string): ReporterSessionContext | undefined
 }
 
+function isTicketWorktreeBasename(name: string): boolean {
+  return /^[a-z]+(?:-[a-z0-9]+){0,3}-[a-f0-9]{12}$/.test(name)
+}
+
+function safeRealpath(path: string): string {
+  try { return realpathSync(path) } catch { return resolve(path) }
+}
+
 function reporterInstructions(context: ReporterSessionContext): string {
   const { request, view, scenario_id: scenarioId } = context
   return [
@@ -69,7 +79,7 @@ function reporterInstructions(context: ReporterSessionContext): string {
     `授权能力：${JSON.stringify(request.permissions)}${scenarioId ? `；本地仿真场景：${scenarioId}` : ''}`,
     '只使用当前 DSH Session 提供的只读文件观察和 Reporter 工具。仿真动作必须经 LocalReporter/Runtime/Engine，等待 Superagent 的真实响应；不得伪造回复、直接修改业务状态或发布平台消息。',
     request.ticket_id ? `当前 DSH Workspace 绑定到同项目执行工单 ${request.ticket_id} 的只读目录。主动审查实现和相关测试，并根据线索扩展到关联调用路径、组件与失败处理；具体检查范围由你判断，不要只停留在单个文件表面。` : '当前没有绑定同项目源码目录。不要把缺少目录或命令权限当作正常收尾理由；若源码访问、运行命令或构建结果是继续目标所必需的，通过 reporter_candidate 向编排者提出具体执行请求，说明目的和需要的 Worker 结果。编排者会依据原始人类请求决定是否用现有工单链路派给 Worker，并经当前 Session 回传结果；这条 relay 不是工单或用户授权。你不能自行执行、派工、指定路径或假称已读取源码。与此同时继续所有可行的调查方向，不要求用户重发请求。',
-    request.permissions.browser ? '本次已授权截图 GUI。请使用实际截图图像观察界面，并通过 GUI 像真实用户一样交互；只读 HTTP 或可访问性文本不能代替截图审查。' : '本次未授权截图 GUI，不要声称看过截图；如实说明后继续源码和其他授权方向。',
+    request.permissions.browser ? '本次已授权截图 GUI。请使用实际截图图像观察界面，并通过 GUI 像真实用户一样交互；只读 HTTP 或可访问性文本不能代替截图审查。建议先通过 `observe` 勘察全站页签、子分组、顶栏与弹窗结构，再结合 `fresh_page: true` 的 `reporter_browser_run_probe`、`audit()`、`page.waitForResponse`、增量异常/网络/布局告警与 `@ref`/`batch`/`evaluate` 分模块循环遍历列表每一行、全部开关与下拉框、跨控件组合态（勾选/筛选与排序/翻页组合、隐藏非法条件字段后提交）、表单保存校验/故障注入、连续输入异步竞态、关闭所有弹窗/抽屉后滚动锁与焦点复原、方向键双向键盘导航与多视口响应式布局；操作有限条目列表的删除/归档时优先单条测试并立刻验证撤销/恢复链路。' : '本次未授权截图 GUI，不要声称看过截图；如实说明后继续源码和其他授权方向。',
     '发现未确认疑点时调用 reporter_candidate，将它作为待验证调查分支 relay 给编排者。工具结果包含稳定 candidate_id、investigation_status=investigating 和 continue_investigation=true。疑点 relay 后必须在当前 DSH Session 继续调查、复现和核验同一分支；执行依赖 relay 后继续所有可行方向，并在 Worker 结果返回后核验该分支。不能因消息送达而等待批准、换题或结束审查。编排者的回复只处理当前分支，提供意见或证据，不替代你的核验；单个候选被否决或暂不派工不结束整轮。候选不是最终问题或工单。',
     '只有证据、影响和复现/源码依据已经足够明确的问题，才调用 reporter_submit_finding 进入正常工单链路；该工具不接受不确定置信度。完成调查、确认或排除当前分支后，再继续其他合理方向。',
     '完成对当前可用源码与截图 GUI 方向的充分调查，且没有未完成的调查分支后，调用 reporter_submit_report。最终“发现的问题”只能包含已经成功提交的 confirmed finding；已排除分支不作为问题，确实受阻的分支只能作为未确认背景，不能写成问题结论。摘要和完整报告均为自由文本，不要求 JSON、固定模板、最少发现数或文件清单。',
@@ -88,6 +98,16 @@ export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-super
 /** Stable DSH identity for the Orchestrator that owns one ProjectSource. */
 export function projectOrchestratorSessionId(projectId: string): string {
   return `orchestrator-${key('project-orchestrator', projectId)}`
+}
+
+/** Readable repository label for workspace and session titles (`host/group/project` when non-GitHub). */
+export function projectDisplayLabel(project: { repository: string; host?: string } | undefined, fallback: string): string {
+  return project?.host && project.host !== 'github.com' ? `${project.host}/${project.repository}` : project?.repository || fallback
+}
+
+/** Concise orchestrator session title placing role and repository first so narrow sidebars stay legible. */
+export function projectOrchestratorTitle(label: string): string {
+  return `编排 · ${label}`
 }
 
 function isProjectOrchestratorId(sessionId: string, masterId: string): boolean {
@@ -220,10 +240,19 @@ export class Sessions {
   }
   /** Resolves or creates a persistent DSH session and applies its role-specific model, prompt, tools and workspace. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
-    return this.ensureWithModel(id, cwd, title, role)
+    if (role === 'worker') {
+      const ticketId = ticketOfSession(id)
+      const projectId = ticketId ? this.host.projectForTicket(ticketId) : undefined
+      const project = projectId ? this.host.projectSources().find(item => item.id === projectId) : undefined
+      if (project && projectId) {
+        const label = projectDisplayLabel(project, projectId)
+        return this.ensureWithModel(id, cwd, `[${label}] ${title}`, role, undefined, `${label} · ${title.slice(0, 48)}`)
+      }
+    }
+    return this.ensureWithModel(id, cwd, title, role, undefined, title.slice(0, 60))
   }
   /** Creates or resumes the stable, project-scoped Orchestrator DSH Session. */
-  async ensureProjectOrchestrator(projectId: string, stateDir: string, title: string): Promise<Agent> {
+  async ensureProjectOrchestrator(projectId: string, stateDir: string, title?: string): Promise<Agent> {
     const id = projectOrchestratorSessionId(projectId)
     if (this.host.closing()) throw new Error('Runtime is stopping')
     if (this.host.projectIdForSession(id) !== projectId || !this.host.projectIds().includes(projectId)) {
@@ -231,8 +260,9 @@ export class Sessions {
     }
     const pending = this.projectSessionEnsures.get(projectId)
     if (pending) return pending
+    const label = projectDisplayLabel(this.host.projectSources().find(item => item.id === projectId), projectId)
     const workspace = projectOrchestratorWorkspace(stateDir, projectId)
-    const ensure = this.ensureWithModel(id, workspace, title, 'orchestrator')
+    const ensure = this.ensureWithModel(id, workspace, title || projectOrchestratorTitle(label), 'orchestrator', undefined, label)
       .then(agent => { this.projectSessionFailures.delete(projectId); return agent })
       .catch(error => {
         const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
@@ -246,8 +276,8 @@ export class Sessions {
   private async ensureEffectProject(projectId: string | undefined): Promise<void> {
     if (!projectId || !this.host.projectIds().includes(projectId)) throw new Error(`No ready ProjectSource can receive this Orchestrator message${projectId ? ` (${projectId})` : ''}`)
     const project = this.host.projectSources().find(item => item.id === projectId)
-    const label = project?.host && project.host !== 'github.com' ? `${project.host}/${project.repository}` : project?.repository || projectId
-    await this.ensureProjectOrchestrator(projectId, this.host.stateDir, `dsh-superagent orchestrator ${label}`)
+    const label = projectDisplayLabel(project, projectId)
+    await this.ensureProjectOrchestrator(projectId, this.host.stateDir, projectOrchestratorTitle(label))
   }
   /** Creates or resumes a Reporter Session with a DSH-supported selection and returns that exact selection for its run view. */
   async ensureReporter(id: string, cwd: string, title: string): Promise<RoleModel> {
@@ -256,24 +286,51 @@ export class Sessions {
     const requested = ('error' in resolved ? undefined : reporterSessionModel(resolved.agent))
       ?? this.host.store.settings().reporterModel
       ?? selectReporterModel(await this.ctx.sessionController.modelCatalog())
-    const agent = await this.ensureWithModel(id, cwd, title, 'reporter', requested)
+    const reporter = this.host.reporter?.(id)
+    const projectId = reporter?.request.project_source_id
+    const project = projectId ? this.host.projectSources().find(item => item.id === projectId) : undefined
+    const label = project && projectId ? projectDisplayLabel(project, projectId) : undefined
+    const clean = title.replace(/^Reporter[：:]\s*/, '')
+    const sessionTitle = label ? `巡检 · ${label} · ${clean}` : title
+    // Shared ticket worktrees keep the ticket's workspace title; isolated reporter workspaces get the repository name.
+    const workspaceTitle = label && !reporter?.request.ticket_id ? `巡检 · ${label}` : undefined
+    const agent = await this.ensureWithModel(id, cwd, sessionTitle, 'reporter', requested, workspaceTitle)
     const selection = reporterSessionModel(agent)
     if (selection) return selection
     throw new Error('Reporter DSH Session has no persisted model selection')
   }
-  private async ensureWithModel(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker' | 'reporter', reporterModel?: RoleModel): Promise<Agent> {
+  private async syncWorkspaceTitle(cwd: string, title: string,
+    created?: { title?: string; setTitle?(title: string): Promise<void> }): Promise<void> {
+    const registry = this.ctx.workspaceRegistry as {
+      resolveByPath?(path: string): Promise<{ title?: string; setTitle?(title: string): Promise<void> } | undefined>
+    }
+    const workspace = created ?? await registry.resolveByPath?.(cwd).catch(() => undefined)
+    if (workspace?.setTitle && workspace.title !== title) {
+      await workspace.setTitle(title).catch(() => {})
+    }
+  }
+  private async ensureWithModel(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker' | 'reporter',
+    reporterModel?: RoleModel, workspaceTitle?: string): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
+    let createdWorkspace: { id: WorkspaceId; title?: string; setTitle?(title: string): Promise<void> } | undefined
     if ('error' in result && result.error.code === 'session/not-found') {
-      // DSH registers an existing directory. Project orchestrators own their workspace under stateDir.
-      if (role === 'orchestrator' && this.host.projectIdForSession(id)) await mkdir(cwd, { recursive: true, mode: 0o700 })
-      const workspace = await ctx.workspaceRegistry.create(cwd)
-      // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
-        agentPreset: role === 'worker' ? WORKER_PRESET : role === 'reporter' ? REPORTER_PRESET : ROUTER_PRESET })
+      // Only per-repository orchestrators register a DSH Workspace; per-ticket workers and reporters run in `cwd` without cluttering the sidebar.
+      if (role === 'orchestrator') {
+        if (this.host.projectIdForSession(id)) await mkdir(cwd, { recursive: true, mode: 0o700 })
+        const registry = ctx.workspaceRegistry as {
+          create(path: string, title?: string): Promise<{ id: WorkspaceId; title?: string; setTitle?(title: string): Promise<void> }>
+        }
+        createdWorkspace = await registry.create(cwd, workspaceTitle)
+        await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: createdWorkspace.id, agentPreset: ROUTER_PRESET })
+      } else {
+        await ctx.sessionController.create({ sessionId: id as SessionId, ...(cwd ? { cwd } : {}),
+          agentPreset: role === 'worker' ? WORKER_PRESET : REPORTER_PRESET })
+      }
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error
+    if (role === 'orchestrator' && workspaceTitle) await this.syncWorkspaceTitle(cwd, workspaceTitle, createdWorkspace)
     const settings = this.host.store.settings()
     const model = role === 'orchestrator' ? settings.eval.model : role === 'worker' ? settings.executor.model : reporterModel ?? null
     if (role === 'reporter' && !model) throw new Error('Reporter DSH model selection is unavailable')
@@ -283,6 +340,36 @@ export class Sessions {
     else if (role === 'orchestrator' && this.host.projectIdForSession(id)) ctx.permissionPresets.set(result.agent.session, 'workspace-write')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
+  }
+  /** Non-destructively removes sidebar Workspace registrations created by older builds for ephemeral ticket worktrees or reporter runs, keeping project workspaces and all logs intact. */
+  async pruneEphemeralWorkspaces(): Promise<void> {
+    const registry = this.ctx.workspaceRegistry as {
+      list?(): readonly { id: WorkspaceId; path: string; sessionIds: readonly SessionId[] }[]
+      delete?(id: WorkspaceId): Promise<boolean>
+    }
+    const workspaces = registry.list?.() ?? []
+    if (!registry.delete || !workspaces.length) return
+    const keepPaths = new Set(this.host.projectSources().map(project =>
+      safeRealpath(projectOrchestratorWorkspace(this.host.stateDir, project.id))))
+    const ticketDirs = new Set(this.host.store.tickets.list().map(ticket => ticket.execution?.directory)
+      .filter((dir): dir is string => typeof dir === 'string' && !!dir).map(safeRealpath))
+    const defaultWorkRoot = safeRealpath(join(this.host.stateDir, 'work'))
+    const customWorkRoot = safeRealpath(executionRoot(this.host.store.settings(), this.host.stateDir))
+    const statePath = safeRealpath(this.host.stateDir)
+    for (const ws of workspaces) {
+      const wsPath = safeRealpath(ws.path)
+      if (keepPaths.has(wsPath)) continue
+      const isTicketDir = ticketDirs.has(wsPath)
+        || dirname(wsPath) === defaultWorkRoot
+        || (dirname(wsPath) === customWorkRoot && isTicketWorktreeBasename(basename(wsPath)))
+      const isLegacyStateWs = wsPath === statePath
+        && ws.sessionIds.every(sid => sid === this.host.masterId || sid.startsWith('worker-') || sid.startsWith('reporter-'))
+      const isEphemeralOnly = ws.sessionIds.length > 0
+        && ws.sessionIds.every(sid => sid.startsWith('worker-') || sid.startsWith('reporter-'))
+      if (isTicketDir || isLegacyStateWs || isEphemeralOnly) {
+        await registry.delete(ws.id).catch(() => {})
+      }
+    }
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
