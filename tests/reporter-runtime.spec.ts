@@ -457,6 +457,29 @@ it('projects a restored Reporter Session model from its actual DSH request heade
     .resolves.toEqual({ provider: 'persisted-provider', model: 'persisted-model', reasoningEffort: 'medium' })
 })
 
+it('uses the saved Reporter model for new runs and keeps the model of an existing Session', async () => {
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_ENABLED', '1')
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_TOKEN', 'a-test-capability-with-more-than-32-characters')
+  host = await startRuntime()
+  const { runtime } = host
+  const firstModel = { provider: 'reporter-route', model: 'reviewer', reasoningEffort: 'medium' }
+  const secondModel = { provider: 'next-route', model: 'next-reviewer' }
+  const save = async (reporter: typeof firstModel | typeof secondModel | null) => {
+    await runtime.settings.save('models', { orchestrator: null, worker: null, reporter }, runtime.store.blockRevision('models'), 'panel')
+  }
+  const start = (idempotency_key: string) => runtime.reporterRuns!.start({ idempotency_key, goal: '核对模型配置',
+    project_source_id: 'github', mode: 'simulation', permissions: { simulation: true } })
+  await save(firstModel)
+  const first = await start('configured-reporter')
+  expect(first.model).toEqual(firstModel)
+  await save(secondModel)
+  await expect(runtime.sessions.ensureReporter(first.session_id, host.directory, '现有报告者')).resolves.toEqual(firstModel)
+  expect((await start('updated-reporter')).model).toEqual(secondModel)
+  await save(null)
+  expect((await start('default-reporter')).model).toEqual({ provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' })
+  expect(host.controller.selectModel).not.toHaveBeenCalled()
+})
+
 it('routes a listed user stop action on an active thread through the real Engine', async () => {
   vi.stubEnv('DSH_SUPERAGENT_REPORTER_ENABLED', '1')
   vi.stubEnv('DSH_SUPERAGENT_REPORTER_TOKEN', 'a-test-capability-with-more-than-32-characters')

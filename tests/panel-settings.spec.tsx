@@ -29,10 +29,8 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   await click(zh['mode.auto'])
   await type(field<HTMLInputElement>(zh.evalTimeout), '180')
-  const [provider, model] = all('.dt-model input')
-  await type(provider as HTMLInputElement, 'worker-provider'); await type(model as HTMLInputElement, 'worker-model')
   await click(zh.save)
-  expect(server.settings.eval).toEqual({ mode: 'auto', timeoutSeconds: 180, model: { provider: 'worker-provider', model: 'worker-model' } })
+  expect(server.settings.eval).toEqual({ mode: 'auto', timeoutSeconds: 180, model: null })
   await click(find(zh['promptPart.runtime/work'], '.dt-settings-link'))
   await type(field<HTMLInputElement>(zh.maxWorkers), '5')
   // An empty root uses the default directory, which the field names instead of looking set.
@@ -48,16 +46,59 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   await click('DSH_SUPERAGENT_DIR')
   expect(field<HTMLTextAreaElement>(zh.prepareCommand).value).toBe('git worktree add "$DSH_SUPERAGENT_DIR"')
   await type(field<HTMLInputElement>(zh.blockedCommands), 'gh-personal  gh.other')
-  const [workerProvider, workerModel, effort] = all('.dt-model input')
-  await type(workerProvider as HTMLInputElement, 'worker-provider'); await type(workerModel as HTMLInputElement,
-    'worker-model'); await type(effort as HTMLInputElement, 'high')
-  expect([...document.querySelectorAll('#dt-worker-model-efforts option')].map(option => option.getAttribute('value'))).toEqual(['high'])
   await click(zh.save)
   expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
-    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
-      model: 'worker-model', reasoningEffort: 'high' } })
+    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: null })
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
     'settings/executor'])
+})
+
+it('saves all three role models together and shares one model catalog request', async () => {
+  await mount()
+  await click(tab(zh['tab.settings']))
+  await click(find(zh['settingsGroup.models'], '.dt-settings-link'))
+  expect(all('.dt-model')).toHaveLength(3)
+  expect(server.requests.filter(request => request.method === 'GET' && request.path === 'models')).toHaveLength(1)
+
+  const [orchestratorProvider, orchestratorModel, orchestratorEffort, workerProvider, workerModel, workerEffort,
+    reporterProvider, reporterModel, reporterEffort] = all('.dt-model input') as HTMLInputElement[]
+  await type(orchestratorProvider!, 'orchestrator-provider'); await type(orchestratorModel!, 'orchestrator-model')
+  await type(orchestratorEffort!, 'medium')
+  await type(workerProvider!, 'worker-provider'); await type(workerModel!, 'worker-model'); await type(workerEffort!, 'high')
+  expect([...document.querySelectorAll('#dt-model-worker-efforts option')].map(option => option.getAttribute('value'))).toEqual(['high'])
+  await type(reporterProvider!, 'reporter-provider'); await type(reporterModel!, 'reporter-model'); await type(reporterEffort!, 'low')
+  await click(zh.save)
+
+  expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/models'])
+  expect(server.settings.eval.model).toEqual({ provider: 'orchestrator-provider', model: 'orchestrator-model', reasoningEffort: 'medium' })
+  expect(server.settings.executor.model).toEqual({ provider: 'worker-provider', model: 'worker-model', reasoningEffort: 'high' })
+  expect(server.settings.reporterModel).toEqual({ provider: 'reporter-provider', model: 'reporter-model', reasoningEffort: 'low' })
+  expect(server.revisions.models).toBe(1)
+  expect(server.revisions.eval).toBe(2)
+  expect(server.revisions.executor).toBe(1)
+
+  server.history = { current: 1, policyVersion: 'abcdef1234567890', items: [{ revision: 1, savedAt: '2026-09-23T00:00:00Z',
+    source: 'panel', policyVersion: 'abcdef1234567890', policyChanged: false, notified: [], block: 'models',
+    changes: [{ code: 'evalModel' }, { code: 'executorModel' }, { code: 'reporterModel' }] }] }
+  await click(zh.configHistory)
+  for (const role of ['编排者模型', '执行者模型', '报告者模型']) expect(text()).toContain(role)
+
+  await click(find(zh['settingsGroup.eval'], '.dt-settings-link'))
+  expect(all('.dt-model')).toHaveLength(0)
+  await click(find(zh['settingsGroup.execution'], '.dt-settings-link'))
+  expect(all('.dt-model')).toHaveLength(0)
+})
+
+it('localizes a model settings error with the translated role name', async () => {
+  await mount()
+  await click(tab(zh['tab.settings']))
+  await click(find(zh['settingsGroup.models'], '.dt-settings-link'))
+  const inputs = all('.dt-model input') as HTMLInputElement[]
+  await type(inputs[6]!, 'unavailable-provider')
+  await type(inputs[7]!, 'reporter-model')
+  await click(zh.save)
+  expect(document.querySelector('.dt-savebar [role="alert"]')?.textContent)
+    .toBe('报告者模型不可用：provider route not found')
 })
 
 it('loads configuration history on demand with localized changes, Source field labels and notified Tickets', async () => {
@@ -128,7 +169,7 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '提示词', '部署'])
+  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '模型', '评估', '执行', '提示词', '部署'])
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
   for (const [tab, group] of [['来源', '来源'], ['评估', '评估'], ['执行', '执行']] as const) {
     await click(find(tab, '[role="tab"]'))

@@ -4,7 +4,9 @@ import { UserError } from '../src/core/index.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { Setup } from '../src/app/setup.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
+import { policyHistory } from '../src/app/settings-history.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
+import { policyVersion } from '../src/policy.ts'
 
 let h: Host | undefined
 afterEach(async () => { await h?.stop(); h = undefined })
@@ -98,4 +100,102 @@ it('records nothing for a pause that changes nothing, refuses a sync while setup
   await expect(settings.sync('feishu')).rejects.toThrow(new UserError('nothingToSync', { source: 'feishu' }))
   vi.mocked(Setup.prototype.configured).mockRestore()
   expect(() => settings.block('source:x')).toThrow(new UserError('unknownBlock', { block: 'source:x' }))
+})
+
+it('saves all role models as one block without restarting or notifying the Orchestrator', async () => {
+  h = await startRuntime()
+  const { settings, store } = h.runtime
+  await h.runtime.idle()
+  const agent = h.agents.get(h.routerId)!
+  agent.inject.mockClear()
+  const restart = vi.spyOn(Setup.prototype, 'restart')
+  const configured = vi.spyOn(Setup.prototype, 'configured').mockReturnValue(false)
+  const revision = store.blockRevision('models')
+  const evalRevision = store.blockRevision('eval'), executorRevision = store.blockRevision('executor')
+  expect(store.settings().reporterModel).toBeNull()
+  expect(settings.block('models')).toEqual({ block: 'models', revision, value: { orchestrator: null, worker: null, reporter: null } })
+  expect(settings.view().models).toEqual({ revision, value: { orchestrator: null, worker: null, reporter: null } })
+  const values = {
+    orchestrator: { provider: 'orchestrator-provider', model: 'orchestrator-model' },
+    worker: { provider: 'worker-provider', model: 'worker-model' },
+    reporter: { provider: 'reporter-provider', model: 'reporter-model', reasoningEffort: 'medium' },
+  }
+  await expect(settings.save('models', values, revision, 'panel')).resolves.toMatchObject({ saved: true, revision: revision + 1, restarting: false,
+    context_delivery: 'injected' })
+  expect(store.settings()).toMatchObject({ eval: { model: values.orchestrator }, executor: { model: values.worker }, reporterModel: values.reporter })
+  expect([store.blockRevision('eval'), store.blockRevision('executor')]).toEqual([evalRevision + 1, executorRevision + 1])
+  expect(policyHistory(store, h.runtime.sources, policyVersion(store.settings())).items[0]?.changes)
+    .toEqual(expect.arrayContaining([{ code: 'evalModel' }, { code: 'executorModel' }, { code: 'reporterModel' }]))
+  await h.runtime.idle()
+  expect(agent.inject).not.toHaveBeenCalled()
+  expect(restart).not.toHaveBeenCalled()
+  expect(h.runtime.effects.pending('notice')).toBe(false)
+  configured.mockRestore()
+
+  // Changing only the Reporter model does not invalidate drafts for the legacy eval/executor forms.
+  const modelsRevision = store.blockRevision('models')
+  const nextEvalRevision = store.blockRevision('eval'), nextExecutorRevision = store.blockRevision('executor')
+  await settings.save('models', { ...values, reporter: { provider: 'reporter-provider', model: 'reporter-model-2' } }, modelsRevision, 'panel')
+  expect([store.blockRevision('eval'), store.blockRevision('executor')]).toEqual([nextEvalRevision, nextExecutorRevision])
+
+  // A legacy mode-only save does not change the unified model revision; a legacy model edit does.
+  const currentEval = store.settings().eval
+  const unifiedRevision = store.blockRevision('models')
+  await settings.save('eval', { ...currentEval, mode: currentEval.mode === 'auto' ? 'observe' : 'auto' }, store.blockRevision('eval'), 'panel')
+  expect(store.blockRevision('models')).toBe(unifiedRevision)
+  const changedEval = { ...store.settings().eval, model: { provider: 'legacy-provider', model: 'legacy-model' } }
+  await settings.save('eval', changedEval, store.blockRevision('eval'), 'panel')
+  expect(store.blockRevision('models')).toBe(unifiedRevision + 1)
+
+  // Resolve every changed selection before persisting any role, so a failure leaves all roles and revisions untouched.
+  const before = store.settings()
+  const beforeRevisions = ['models', 'eval', 'executor'].map(block => store.blockRevision(block as 'models' | 'eval' | 'executor'))
+  const llm = (h.ctx as unknown as { llm: { resolveCallConfig: ReturnType<typeof vi.fn> } }).llm
+  llm.resolveCallConfig.mockImplementation(async value => {
+    if ((value as { provider: string }).provider === 'unavailable') throw new Error('model route unavailable')
+    return value
+  })
+  const bad = { orchestrator: { provider: 'new-provider', model: 'new-orchestrator' },
+    worker: { provider: 'new-provider', model: 'new-worker' }, reporter: { provider: 'unavailable', model: 'new-reporter' } }
+  await expect(settings.save('models', bad, store.blockRevision('models'), 'panel')).rejects.toMatchObject({
+    code: 'roleModelUnavailable', values: { role: 'reporter', error: 'model route unavailable' },
+  })
+  expect(store.settings()).toEqual(before)
+  expect(['models', 'eval', 'executor'].map(block => store.blockRevision(block as 'models' | 'eval' | 'executor'))).toEqual(beforeRevisions)
+
+  llm.resolveCallConfig.mockRejectedValueOnce(new Error('legacy route unavailable'))
+  await expect(settings.save('eval', { ...before.eval, model: { provider: 'legacy-unavailable', model: 'model' } },
+    store.blockRevision('eval'), 'panel')).rejects.toMatchObject({ code: 'modelUnavailable', values: { block: 'eval', error: 'legacy route unavailable' } })
+  expect(store.settings()).toEqual(before)
+})
+
+it('rejects stale unified and legacy model drafts in both directions', async () => {
+  h = await startRuntime()
+  const { settings, store } = h.runtime
+  const llm = (h.ctx as unknown as { llm: { resolveCallConfig: ReturnType<typeof vi.fn> } }).llm
+
+  const unifiedValidation = deferred<unknown>()
+  llm.resolveCallConfig.mockImplementation(async value => (value as { model: string }).model === 'pending-unified'
+    ? unifiedValidation.promise : value)
+  const initial = store.settings()
+  const initialModels = settings.block('models').value as { orchestrator: unknown; worker: unknown; reporter: unknown }
+  const pendingUnified = settings.save('models', { ...initialModels, orchestrator: { provider: 'pending', model: 'pending-unified' } },
+    store.blockRevision('models'), 'panel')
+  await settings.save('eval', { ...initial.eval, model: { provider: 'legacy', model: 'saved-first' } }, store.blockRevision('eval'), 'panel')
+  unifiedValidation.resolve({ provider: 'pending', model: 'pending-unified' })
+  await expect(pendingUnified).rejects.toThrow(SettingsConflict)
+  expect(store.settings().eval.model).toEqual({ provider: 'legacy', model: 'saved-first' })
+
+  const legacyValidation = deferred<unknown>()
+  llm.resolveCallConfig.mockImplementation(async value => (value as { model: string }).model === 'pending-legacy'
+    ? legacyValidation.promise : value)
+  const staleEval = store.settings().eval
+  const pendingLegacy = settings.save('eval', { ...staleEval, model: { provider: 'legacy', model: 'pending-legacy' } },
+    store.blockRevision('eval'), 'panel')
+  const currentModels = settings.block('models').value as { orchestrator: unknown; worker: unknown; reporter: unknown }
+  await settings.save('models', { ...currentModels, orchestrator: { provider: 'unified', model: 'saved-first' } },
+    store.blockRevision('models'), 'panel')
+  legacyValidation.resolve({ provider: 'legacy', model: 'pending-legacy' })
+  await expect(pendingLegacy).rejects.toThrow(SettingsConflict)
+  expect(store.settings().eval.model).toEqual({ provider: 'unified', model: 'saved-first' })
 })

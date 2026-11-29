@@ -16,7 +16,7 @@ import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
-import { initializeRoleModel } from './role-models.ts'
+import { bindOrchestratorModel, initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
@@ -254,6 +254,7 @@ export class Sessions {
     const resolved = await this.ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in resolved && resolved.error.code !== 'session/not-found') throw resolved.error
     const requested = ('error' in resolved ? undefined : reporterSessionModel(resolved.agent))
+      ?? this.host.store.settings().reporterModel
       ?? selectReporterModel(await this.ctx.sessionController.modelCatalog())
     const agent = await this.ensureWithModel(id, cwd, title, 'reporter', requested)
     const selection = reporterSessionModel(agent)
@@ -276,7 +277,7 @@ export class Sessions {
     const settings = this.host.store.settings()
     const model = role === 'orchestrator' ? settings.eval.model : role === 'worker' ? settings.executor.model : reporterModel ?? null
     if (role === 'reporter' && !model) throw new Error('Reporter DSH model selection is unavailable')
-    await initializeRoleModel(ctx, result.agent, model)
+    if (role !== 'orchestrator' || !this.host.projectIdForSession(id)) await initializeRoleModel(ctx, result.agent, model)
     await this.decorate(result.agent)
     if (role === 'worker') ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     else if (role === 'orchestrator' && this.host.projectIdForSession(id)) ctx.permissionPresets.set(result.agent.session, 'workspace-write')
@@ -532,6 +533,7 @@ export class Sessions {
     if (!projectMaster && !ticket && !reporter) { this.limitSubagent(agent); return }
     const binding: SessionBinding = { disposers: [], ...(reporter ? { reporter: true as const } : {}), ...(projectId ? { projectId } : {}) }
     this.bindings.set(agent, binding)
+    if (projectMaster) binding.disposers.push(bindOrchestratorModel(this.ctx, agent, () => host.store.settings().eval.model))
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
     if (agent.status === 'idle') this.retryHealth.clear(agent.id)
     this.updateModelHealth()

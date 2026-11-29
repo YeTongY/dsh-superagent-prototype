@@ -2,7 +2,7 @@
 import { SETUP_FIELDS } from '../../deployment.ts'
 import { deploymentForSource } from '../../project-source.ts'
 import { KV } from '../../kv.ts'
-import { policyVersion } from '../../policy.ts'
+import { policyVersion, roleModels } from '../../policy.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
 import { declaredVariables, executionRoot } from '../execution-environment.ts'
 import { feishuProjectForChat, type FeishuConfig, type FeishuBindingError } from '../../sources/feishu.ts'
@@ -67,11 +67,11 @@ function policyOf(sources: SourceRegistry, id: string, health: HealthMap) {
 export function settingsView(store: Store, sources: SourceRegistry, health: HealthMap, setup: SetupState, stateDir: string,
   projectOrchestrators: ProjectOrchestratorView[] = []) {
   const settings = store.settings()
-  const block = <V>(name: 'policy' | 'eval' | 'executor', value: V) => ({ value, revision: store.blockRevision(name) })
+  const block = <V>(name: 'policy' | 'eval' | 'executor' | 'models', value: V) => ({ value, revision: store.blockRevision(name) })
   return {
     policyVersion: policyVersion(settings),
     blocks: { policy: block('policy', settings.policy), eval: block('eval', settings.eval), executor: block('executor',
-      settings.executor) },
+      settings.executor), models: block('models', roleModels(settings)) },
     project_orchestrators: projectOrchestrators,
     sources: sources.instances(settings).map(instance => {
       const kind = sources.kind(instance.kind)

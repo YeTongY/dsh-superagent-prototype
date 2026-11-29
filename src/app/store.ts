@@ -186,12 +186,14 @@ export class Store implements Repositories {
   settings(): Settings { return SettingsSchema.parse(this.settingsVersions.current()?.settings ?? {}) }
   /** Revision of one settings block; each configuration page saves against its own block for optimistic concurrency. */
   blockRevision(block: SettingsSave): number { return this.get(KV.settings.block(block)) ?? 0 }
-  /** Saves settings as the next revision (making it current) and increments `record.block`'s revision counter when present. */
-  saveSettings(value: unknown, record: Omit<SettingsVersion, 'revision' | 'savedAt' | 'settings'> = { source: 'internal', policyVersion: '', policyChanged: false, notified: [] }): Settings {
+  /** Saves settings as the next revision (making it current) and increments the primary and related block counters atomically. */
+  saveSettings(value: unknown, record: Omit<SettingsVersion, 'revision' | 'savedAt' | 'settings'> = { source: 'internal', policyVersion: '', policyChanged: false, notified: [] },
+    relatedBlocks: readonly SettingsSave[] = []): Settings {
     const settings = SettingsSchema.parse(value)
     return this.atomic(() => {
       this.settingsVersions.save(revision => ({ ...record, revision, savedAt: new Date().toISOString(), settings }))
-      if (record.block) this.set(KV.settings.block(record.block), this.blockRevision(record.block) + 1)
+      const blocks = new Set([...(record.block ? [record.block] : []), ...relatedBlocks])
+      for (const block of blocks) this.set(KV.settings.block(block), this.blockRevision(block) + 1)
       return settings
     })
   }

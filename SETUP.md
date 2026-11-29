@@ -86,6 +86,8 @@ GLAB_CONFIG_DIR=/absolute/path/to/project-config glab api --hostname gitlab.inte
 3. **保存设置。** 多项目通过项目 API 注册后，按项目 ID 保存来源和策略。旧单 GitHub 可以依次保存 `github`、可选 `feishu`、`policy` 和 `executor`。在飞书来源中选择机器人已加入的群，并为每个群选择对应项目。prepare 命令使用已确定的 clone 及项目环境。交付要求写明提交身份和合并方式。返回 `restarting: true` 时，等 `scripts/dsh-superagent status` 返回 0，再从 `GET settings` 重新读取 revision。[群绑定及旧配置](docs/009-multi-project-migration.md)
 4. **处理失败。** 保存失败的响应包含 setup 问题。对照部署文档的故障排查表修复；只有无法自行解决的缺失信息或人工步骤才询问运营者。
 
+在 Superagent 面板的「设置 → 模型」可以一次保存三个角色的模型和可选推理强度。保存后，所有项目编排者从下一次模型请求开始采用设置。执行者和报告者在新建会话时采用设置。清空角色的模型设置可继承 DSH 默认模型。
+
 ## 5. 验证与交接
 
 确认 `scripts/dsh-superagent status` 返回 0，且没有 setup 问题。按已授权范围在运营者 profile 配置每小时健康检查；无法在该 profile 操作时提供可供调度的检查提示词。

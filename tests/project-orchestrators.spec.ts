@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { agentEvents } from '@deepseek-ai/dsh-agent'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import { statSync } from 'node:fs'
 import { projectOrchestratorSessionId, projectOrchestratorWorkspace } from '../src/app/sessions.ts'
 import { key } from '../src/core/index.ts'
@@ -33,6 +35,45 @@ function configure(settings: Settings): Settings {
 
 let host: Host | undefined
 afterEach(async () => { await host?.stop(); host = undefined })
+
+it('applies the saved Orchestrator model to existing Sessions for both repositories', async () => {
+  host = await startRuntime(undefined, configure)
+  const orchestrator = { provider: 'custom', model: 'router' }
+  const sessions = projects.map(project => host!.ctx.agents.get(project.sessionId as SessionId)!)
+  expect(await host.api('PUT', 'settings/models', {
+    revision: host.runtime.store.blockRevision('models'), value: { orchestrator, worker: null, reporter: null },
+  })).toMatchObject({ status: 200, body: { restarting: false } })
+  for (const agent of sessions) {
+    expect(host.ctx.agents.get(agent.id)).toBe(agent)
+    const signal = new AbortController().signal
+    const assembly = { sections: [], contexts: [], tools: [], variables: {} }
+    await expect(agent.ctx.waterfall('system-prompt/assemble', assembly, { signal }, async () => assembly))
+      .resolves.toMatchObject({ variables: orchestrator })
+    await expect(agentEvents(agent.ctx, agent).waterfall('agent/request', { turn: 1, step: 1, signal },
+      async () => ({ provider: 'host', model: 'previous' }))).resolves.toEqual(orchestrator)
+  }
+  expect(host.controller.selectModel).not.toHaveBeenCalled()
+})
+
+it('uses the saved Worker default for new tickets while preserving existing Sessions', async () => {
+  host = await startRuntime()
+  const firstModel = { provider: 'custom', model: 'worker-first' }
+  const nextModel = { provider: 'custom', model: 'worker-next', reasoningEffort: 'medium' }
+  const save = async (worker: typeof firstModel | typeof nextModel) => {
+    expect(await host!.api('PUT', 'settings/models', {
+      revision: host!.runtime.store.blockRevision('models'), value: { orchestrator: null, worker, reporter: null },
+    })).toMatchObject({ status: 200, body: { restarting: false } })
+  }
+  const selection = (id: string) => host!.ctx.agents.get(id as SessionId)?.session.snapshotEvents()
+    .findLast(event => event.type === 'model/selection')?.data
+  await save(firstModel)
+  const first = await host.acceptedTicket(github('41', '@agent-bot Fix the first ticket'))
+  expect(selection(first.sessionId)).toEqual(firstModel)
+  await save(nextModel)
+  const next = await host.acceptedTicket(github('42', '@agent-bot Fix the next ticket', {}, 2))
+  expect(selection(next.sessionId)).toEqual(nextModel)
+  expect(selection(first.sessionId)).toEqual(firstModel)
+})
 
 it('routes repositories and their Feishu groups to independent project sessions and replies in the original topic', async () => {
   host = await startRuntime(store => store.set(KV.runtime.masterId, 'orchestrator-legacy'), configure)

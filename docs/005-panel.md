@@ -21,7 +21,7 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 | Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
 | Eval | Decisions with their reason and matched rules |
 | Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments |
-| Settings | Sources, Eval, Execution, Prompts and Deployment. Each group includes its save history |
+| Settings | 来源、模型、评估、执行、提示词和部署。各设置组提供相应保存记录。 |
 
 ### Reading individual records
 
@@ -34,8 +34,9 @@ Ticket details show the originating Trigger, Decision and reason, scope and Poli
 ## Settings groups
 
 - **Sources:** one card per Source with its switch, fields and verified account facts. GitHub also offers receive-all switches for new Issues, pull requests, comments and default-branch CI. Polling and read limits are under Advanced.
-- **Eval:** the Policy version and rules, followed by **On each Source** and the Eval settings. Each Source tab contains its allowed list, membership sync, admission table and bot list. Sync runs at startup and on **Sync now**. The admission table distinguishes receiving scope, sender membership and whether the message addresses the agent. Eval settings select the accept mode, timeout and assessment model.
-- **Execution:** worker model, concurrency, directory root, prepare command and blocked commands. Clicking an available variable inserts it into the prepare command.
+- **模型**。一次保存编排者、执行者和报告者的服务商、模型和可选推理强度。留空时继承 DSH 默认模型。保存后，已存在的项目编排会话从下一次模型请求开始采用设置，执行者和报告者在新建会话时采用设置。
+- **评估**。查看策略版本和规则，配置接单模式、超时，以及各来源的允许名单、成员同步、准入表和机器人名单。成员同步在启动和点击「立即同步」时运行。准入表区分接收范围、发送者身份和消息是否指向智能体。
+- **执行**。配置并发数量、执行目录、准备命令和禁用命令。点击可用环境变量可将它插入准备命令。
 - **Prompts:** **Edit** changes team sections, built-in parts and skills. **Full prompt** shows the assembled text and compares it with saved text or defaults. **History** lists versions. Edited built-in parts are marked changed and can be reset; templates list their required placeholders.
 
   An upgrade that changes an overridden default marks it **Default updated** (默认内容已更新). The panel compares the old and new defaults above the team's text. If the old default was not recorded, it compares the team's text with the new default instead. Choose **Keep my text** or **Use the new default**. Overrides for removed parts are listed below the tab bar and dropped on the next save.

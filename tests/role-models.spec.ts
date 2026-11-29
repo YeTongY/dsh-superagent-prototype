@@ -4,7 +4,8 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { agentEvents, installModelSelection, type Agent, type ModelSelection, type ModelSelectionRef } from '@deepseek-ai/dsh-agent'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import { initializeRoleModel } from '../src/app/role-models.ts'
+import { bindOrchestratorModel, initializeRoleModel } from '../src/app/role-models.ts'
+import type { RoleModel } from '../src/policy.ts'
 const contexts: Context[] = []
 afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())); vi.restoreAllMocks() })
 async function fixture() {
@@ -62,4 +63,24 @@ it('inherits the host when unset and fails unavailable routes before recording a
   resolve.mockRejectedValueOnce(new Error('unknown provider'))
   await expect(initializeRoleModel(ctx, agent, { provider: 'unknown', model: 'x' })).rejects.toThrow('unknown provider')
   expect(agent.session.snapshotEvents().some(event => event.type === 'model/selection')).toBe(false)
+})
+
+it('uses saved models on an existing Orchestrator without changing an assembled request or the host default', async () => {
+  const { ctx, agent, request, record } = await fixture()
+  record({ provider: 'previous', model: 'persisted' })
+  const currentSelection = vi.fn(() => ({ provider: 'host', model: 'default', reasoningEffort: ReasoningEffortId('high') }))
+  ctx.reflect.provide('agentDefaultModel', { currentSelection })
+  let configured: RoleModel | null = { provider: 'router', model: 'first', reasoningEffort: 'low' }
+  bindOrchestratorModel(ctx, agent, () => configured)
+  const signal = new AbortController().signal
+  expect((await ctx.systemPrompt.assemble({ signal })).variables).toMatchObject({ provider: 'router', model: 'first' })
+  configured = { provider: 'router', model: 'second' }
+  expect((await ctx.systemPrompt.assemble()).variables).toMatchObject({ model: 'second' })
+  expect(await request()).toEqual({ provider: 'router', model: 'first', reasoningEffort: 'low' })
+  await ctx.systemPrompt.assemble({ signal })
+  expect(await request()).toEqual({ provider: 'router', model: 'second' })
+  configured = null
+  await ctx.systemPrompt.assemble({ signal })
+  expect(await request()).toEqual({ provider: 'host', model: 'default', reasoningEffort: 'high' })
+  expect(currentSelection).toHaveBeenCalledOnce()
 })
