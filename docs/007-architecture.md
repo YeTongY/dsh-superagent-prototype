@@ -371,8 +371,8 @@ Policy 版本变更时，会计算 `policyEffects`，记录已收到通知的 Ti
 | `src/app/views/records.ts` | 视图共用的数据行：Trigger、Ticket、Thread、Decision 和 Channel 链接；以及 `ownersOf`，用于按请求读取后续消息的归属方。 |
 | `src/app/views/tickets.ts` | 按阶段分类的 Ticket 列表、单个 Ticket 页面、Mandate 依据事实和 Executor 负载。 |
 | `src/app/views/threads.ts` | Thread 列表、单个 Thread 时间线、搜索和 Decision 列表。 |
-| `src/app/views/sources.ts` | Source 状态：每个 Source 实例的状态、最近一天的计数，以及当天被过滤或丢弃的消息。 |
-| `src/app/views/settings.ts` | 设置页面视图：各 block 的 revision、每个 Source 的设置及其 kind 表单，以及执行环境。 |
+| `src/app/views/sources.ts` | Source 状态：每个 Source 实例的状态、飞书机器人名称与应用身份、最近一天的计数，以及当天被过滤或丢弃的消息。 |
+| `src/app/views/settings.ts` | 设置页面视图：各 block 的 revision、每个 Source 的设置及其 kind 表单、飞书机器人身份与项目绑定，以及执行环境。 |
 | `src/app/views/overview.ts` | 总览页面：需要用户处理的 Ticket、问题、最近一天的处理情况和 Executor 负载。 |
 | `src/executor/dsh.ts` | DshExecutor、`WorkerSlots`、`ticketExecution`、`inputMessage` 和 `mandateInstructions`。 |
 | `src/executor/background.ts` | DeepSeek Harness 中 Worker 的后台工作、Session 所拥有的 shell job（`ctx.jobs`）及子代理（`ctx.subagents`）；还包括 `runningJobs`、`untilQuiet`、`killJobs`、`collectJobs`、`stopSubagents`、`stopBackground`、`until` 和 `cancelled`，用于追踪因停止子代理而取消当前轮次的 Worker。 |
@@ -403,20 +403,20 @@ Policy 版本变更时，会计算 `policyEffects`，记录已收到通知的 Ti
 | `src/client/api.ts` | 调用和轮询管理 API（类型定义来自 `src/app/api.ts`），并提供 Eval 状态的 Decision 筛选器。 |
 | `src/client/route.ts` | 标签页、设置分组、`parseRoute` 解析的有类型路由，以及记录上次打开设置分组的路由状态。 |
 | `src/client/overview.tsx` | 总览页面。 |
-| `src/client/source.tsx`、`trigger.tsx`、`eval.tsx`、`execution.tsx` | 每个阶段对应一个文件：展示该阶段状态及其设置（如有）。 |
+| `src/client/source.tsx`、`trigger.tsx`、`eval.tsx`、`execution.tsx` | 每个阶段对应一个文件：展示该阶段状态及其设置（如有）；Source 设置提供按飞书机器人隔离的工作区及机器人、群、仓库关联。 |
 | `src/client/thread.tsx`、`ticket.tsx` | 记录详情页：Thread 页面展示时间线，Ticket 页面展示授权、Input 和 Assignment。 |
 | `src/client/settings.tsx` | Settings 标签页：设置分组导航和当前显示的分组。 |
 | `src/client/models.tsx` | 在同一表单中查看并保存编排者、执行者和报告者的模型。 |
 | `src/client/settings-kit.tsx` | 设置 block 的构建组件：各阶段分组共用的设置、`useBlockDraft`、字段（包括 Source kind 的字段）和保存历史。 |
 | `src/client/prompts.tsx` | Prompt 设置：页面持有读取的视图，编辑器持有草稿；Edit、Full prompt 和 History 标签页根据这些状态渲染。内置部分的编辑器会显示已变更的默认值，并可保留或移除 override。 |
 | `src/client/prompt-config.ts` | 以纯函数形式处理 Prompt 配置：按区段划分的团队配置、Skill 名称、内置部分（`part/<key>`，含 `withOverride`）、Prompt 视图显示的部分标题，以及完整 Prompt 的逐行差异。 |
-| `src/client/deployment.tsx` | Deployment 设置，也会显示在 DeepSeek Harness Plugin Manager 中。 |
+| `src/client/deployment.tsx` | Deployment 设置，也会显示在 DeepSeek Harness Plugin Manager 中，并展示已解析的飞书机器人身份及 Setup 问题。 |
 | `src/client/draft.tsx` | 设置草稿：`draftReducer`、草稿状态、与较新保存 revision 的合并逻辑、`saveBarText`（保存栏文案）和保存栏。 |
 | `src/client/controls.tsx` | DeepSeek Harness 控件的本地实现。由于 bundle 不导入 `@deepseek-ai/dsh-client-ui-primitives`，这些控件会遵循宿主的标记结构、键盘行为和设计 token；它们不读取 context。 |
 | `src/client/widgets.tsx` | 页面共用的小型组件，这些组件会读取面板 context：区块、页面标题、加载状态、时间、链接、需确认的操作、Setup 检查和 Markdown。 |
 | `src/client/rows.tsx` | 页面共用的数据行：Ticket、Thread 和 Decision 行、Thread 标签，以及自动消息序列的折叠显示。 |
 | `src/client/markdown.ts` | 将报告和问题中的 Markdown 子集及消息中的裸地址解析为区块和行内部分。 |
-| `src/client/text.ts` | 按键获取文案，并生成领域值、原因、发送者和时间的显示文本。 |
+| `src/client/text.ts` | 按键获取文案，并生成领域值、原因、来源名称、发送者和时间的显示文本。 |
 | `src/client/marks.ts` | 为视图分类的状态生成标记：Ticket 或 Thread 阶段、Source 状态和 Decision 结果；每个标记包含圆点、图标、色调和标签。 |
 | `src/client/locales.ts` | 两种语言的全部文案，以及[001 领域模型](001-domain.md)中的术语表。 |
 | `src/client/client.css`、`css.d.ts` | 管理面板样式表，并以文本方式加载。 |
@@ -477,6 +477,7 @@ GitHub、GitLab 与 Feishu Source 分别从 `./github-watch`、`./gitlab-watch` 
 | `tests/service-script.spec.ts` | 使用伪造的 `ps`、`tmux` 和 `dsh` 测试 `scripts/dsh-superagent`。 |
 | `tests/docker-auto-update.spec.ts` | 使用伪造的 `docker` CLI、临时备份目录和模拟 `/orchestrator/api/state` 服务测试 `scripts/docker-auto-update`。 |
 | `tests/client.spec.tsx`、`tests/navigation.spec.ts`、`tests/controls.spec.tsx` | 客户端插件的注册与轮询、Session 导航和路由状态、本地控件，以及管理面板的无循环导入结构。 |
+| `tests/fixtures/panel-server.ts` | 面板测试使用的管理 API fixture，按飞书机器人隔离配置、状态、群标签及标签刷新，并模拟创建机器人。 |
 | `tests/panel-overview.spec.tsx`、`panel-source.spec.tsx`、`panel-trigger.spec.tsx`、`panel-eval.spec.tsx`、`panel-execution.spec.tsx` | 使用按路由响应的伪造管理 API 测试管理面板各页面。 |
 | `tests/panel-pagination.spec.tsx` | 评估、触发和执行列表跨服务端分页上限加载，轮询插入和删除后的前缀重建、筛选重置，以及后续页失败后的保留与恢复。 |
 | `tests/panel-settings.spec.tsx`、`panel-prompts.spec.tsx`、`panel-deployment.spec.tsx`、`panel-panel.spec.tsx` | 设置分组、草稿和历史、Prompt、Deployment 页面，以及管理面板搜索、术语表和路由状态。 |

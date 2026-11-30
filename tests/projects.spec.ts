@@ -8,6 +8,8 @@ import { Engine, type Candidate, type Ticket } from '../src/core/index.ts'
 import { Store } from '../src/app/store.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { githubKind } from '../src/sources/github.ts'
+import { feishuKind, feishuTrigger } from '../src/sources/feishu.ts'
+import { feishuSourceId } from '../src/sources/feishu-trigger.ts'
 import { issueTrigger, type GithubIssue } from '../src/sources/github-trigger.ts'
 import { sourceContextOf } from '../src/app/source-context.ts'
 import { environmentLines, ticketEnvironment } from '../src/app/execution-environment.ts'
@@ -54,6 +56,36 @@ function harness() {
 }
 
 describe('项目身份与边界', () => {
+  it('injects one ticket-bound Feishu bot source and its CLI identity into a worker environment', () => {
+    const h = harness()
+    h.sources.register(feishuKind)
+    const [first, second] = h.ids as [string, string]
+    const sourceA = feishuSourceId('cli_a'), sourceB = feishuSourceId('cli_b')
+    const configA = feishuKind.schema.parse({ chats: [{ chatId: 'oc_shared', projectSourceId: first, listen: 'all' }] })
+    const configB = feishuKind.schema.parse({ chats: [{ chatId: 'oc_shared', projectSourceId: second, listen: 'all' }] })
+    const settings = SettingsSchema.parse({ ...h.store.settings(), sources: { ...h.store.settings().sources,
+      [sourceA]: { kind: 'feishu', enabled: true, config: configA }, [sourceB]: { kind: 'feishu', enabled: true, config: configB } } })
+    h.store.saveSettings(settings)
+    const deployment = testDeployment({ ...h.deployment, feishuBots: {
+      [sourceA]: { id: sourceA, cli: '/bin/false', appId: 'cli_a', botId: 'ou_a', brand: 'feishu', name: 'Bot A' },
+      [sourceB]: { id: sourceB, cli: '/bin/false', appId: 'cli_b', botId: 'ou_b', brand: 'lark', name: 'Bot B' },
+    } })
+    const trigger = feishuTrigger({ message_id: 'om_worker', chat_id: 'oc_shared', chat_type: 'group', sender_id: 'ou_alice',
+      sender_type: 'user', content: 'build', create_time: '1' }, 'ou_a', 'cli_a', sourceA)!
+    const bound = { ...trigger, meta: { ...trigger.meta, projectSourceId: first } }
+    const ticket = { id: 'worker-ticket', title: 'build', decisionId: 'decision', mandate: { strength: 'explicit' as const,
+      policyVersion: '', basis: { via: 'listed' as const }, actor: { source: sourceA, id: 'ou_alice' }, scope: first },
+      channels: [trigger.channel!], assignments: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '',
+      origin: { triggerId: trigger.id, triggerIds: [trigger.id] },
+      execution: { name: 'worker-ticket', directory: '/tmp/worker-ticket', assignment: '' } } as Ticket
+    const variables = ticketEnvironment({ deployment, sources: h.sources, settings, ticket, trigger: bound })
+    for (const key of ['DSH_SUPERAGENT_FEISHU_SOURCE', 'DSH_SUPERAGENT_FEISHU_BOT', 'DSH_SUPERAGENT_FEISHU_CHAT']) {
+      expect(variables.filter(variable => variable.key === key)).toHaveLength(1)
+    }
+    expect(Object.fromEntries(variables.map(variable => [variable.key, variable.value]))).toMatchObject({
+      DSH_SUPERAGENT_FEISHU_SOURCE: sourceA, DSH_SUPERAGENT_FEISHU_BOT: 'Bot A', DSH_SUPERAGENT_FEISHU_CHAT: 'oc_shared',
+    })
+  })
   it('规范化 host/项目路径，并按 Provider、host 和完整路径区分身份', () => {
     const id = projectSourceId('gitlab', 'GitLab.Internal', '/Team/Sub/Repo.git/')
     expect(id).toBe(projectSourceId('gitlab', 'gitlab.internal', 'team/sub/repo'))

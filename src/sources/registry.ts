@@ -5,6 +5,7 @@ import { HealthBoard, type HealthEntry } from '../infra/health.ts'
 import { AdmissionTableSchema, type Settings } from '../policy.ts'
 import { projectSourceId } from '../project-source.ts'
 import type { ChannelLink, ChannelLinks, SourceInstance, SourceKind, TriggerContext, VariableSpec } from './kind.ts'
+import { isFeishuSourceId } from '../core/model.ts'
 
 /** Resolve the immutable repository identity stored behind a compatibility Source alias. */
 function configuredIdentity(provider: 'github' | 'gitlab', config: Record<string, unknown>): string | undefined {
@@ -83,6 +84,7 @@ export class SourceRegistry implements SourceScope {
     const config = kind.schema.parse(value.config)
     const existing = this.settings().sources[id]
     if (existing && (existing.kind ?? id) !== kind.kind) throw new Error('不能修改现有 Source 的 Provider')
+    if (kind.kind === 'feishu' && !isFeishuSourceId(id)) throw new Error('飞书 Source ID 必须为 feishu 或 feishu-<24 位小写十六进制>')
     if (existing && id === kind.kind && (kind.kind === 'github' || kind.kind === 'gitlab')) {
       const previous = configuredIdentity(kind.kind, existing.config)
       const next = configuredIdentity(kind.kind, config)
@@ -140,7 +142,9 @@ export class SourceRegistry implements SourceScope {
   }
   link(channel: ChannelRef, links: ChannelLinks): ChannelLink {
     const config = this.instance(channel.source)?.config
-    const link = this.kind(channel.source)?.channel?.link(channel.address, { ...links,
+    const link = this.kind(channel.source)?.channel?.link(channel.address, { ...links, source: channel.source,
+      ...(links.feishuBots ? { feishuBots: links.feishuBots } : {}),
+      ...(links.feishuBots?.[channel.source] ? { feishu: links.feishuBots[channel.source] } : {}),
       ...(typeof config?.repository === 'string' && config.repository ? { repository: config.repository } : {}) })
     return link ?? { url: '', label: { zh: channel.source, en: channel.source } }
   }
@@ -172,7 +176,7 @@ export class SourceRegistry implements SourceScope {
   /** Project Providers need bound credentials; other kinds keep the host Commands instance. */
   private forSource(commands: Commands, source: string): Commands {
     const provider = this.settings().sources[source]?.kind ?? source
-    return (provider === 'github' || provider === 'gitlab') && typeof commands.forSource === 'function'
+    return (provider === 'github' || provider === 'gitlab' || provider === 'feishu') && typeof commands.forSource === 'function'
       ? commands.forSource(source) : commands
   }
   scope(input: { source: string; meta: Record<string, unknown> }, settings = this.settings()): ScopeResult {

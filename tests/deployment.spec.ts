@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Config, executable, machineOf, resolveDeployment, resolveFeishuBot, type Machine, type Probe } from '../src/deployment.ts'
+import { Config, executable, FeishuBotSchema, machineOf, resolveDeployment, resolveFeishuBot, type Machine, type Probe } from '../src/deployment.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 const exec = promisify(execFile)
@@ -97,5 +97,23 @@ describe('setup', () => {
     await refuses('feishuNoBot')
     program(join(dir, 'bin', 'lark-cli'), 'echo "not configured" >&2; exit 1')
     await refuses('feishuCliFailed', { output: expect.stringContaining('not configured') })
+  })
+  it('passes bot-specific config and data directories to every CLI probe and keeps them on the resolved bot', async () => {
+    const configDir = join(dir, 'bot config'), dataDir = join(dir, 'bot data')
+    expect(() => FeishuBotSchema.parse({ cli: 'lark-cli', configDir: 'relative' })).toThrow()
+    expect(() => FeishuBotSchema.parse({ cli: 'lark-cli', dataDir: 'relative' })).toThrow()
+    const calls: string[][] = []
+    const isolatedProbe: Probe = async argv => {
+      calls.push(argv)
+      if (argv.at(-2) === 'auth' && argv.at(-1) === 'status') return JSON.stringify({ appId: 'cli_bot', brand: 'lark', identities: { bot: { status: 'ready' } } })
+      if (argv.at(-1) === 'strict-mode') return 'strict-mode: bot'
+      return JSON.stringify({ bot: { open_id: 'ou_bot', app_name: 'Widgets Bot' } })
+    }
+    const bot = await resolveFeishuBot(machine(), { cli: 'lark-cli', configDir, dataDir }, isolatedProbe, path)
+    expect(bot).toMatchObject({ appId: 'cli_bot', configDir, dataDir })
+    expect(calls).toHaveLength(3)
+    for (const argv of calls) expect(argv).toEqual(expect.arrayContaining([
+      `LARKSUITE_CLI_CONFIG_DIR=${configDir}`, `LARKSUITE_CLI_DATA_DIR=${dataDir}`,
+    ]))
   })
 })

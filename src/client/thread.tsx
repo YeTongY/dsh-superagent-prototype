@@ -107,7 +107,7 @@ function useThreadTimeline(key: string, target: string | undefined) {
 }
 export function ThreadPage({ id, target }: { id: string; target?: string }) {
   const { t, call, navigate, notify } = usePanel()
-  const { state } = usePanelData()
+  const { state, setup } = usePanelData()
   const [decisionsOpen, setDecisionsOpen] = useState(false)
   const { data, error, reload, earlier } = useThreadTimeline(id, target)
   const requeue = useAction(async (trigger: string) => {
@@ -130,7 +130,7 @@ export function ThreadPage({ id, target }: { id: string; target?: string }) {
     <PageHead title={readableMarkers(t, data.title)}>{data.url && <ActionLink href={data.url}>{t('openOriginal')}</ActionLink>}</PageHead>
     {error && <LoadState error={error} loading={false} />}
     <div className="dt-row-meta dt-status-line">
-      <span>{sourceLabel(t, data.source, state?.project_orchestrators)}</span><span>{t('threadLatest',
+      <span>{sourceLabel(t, data.source, state?.project_orchestrators, setup?.accounts?.feishuBots)}</span><span>{t('threadLatest',
         { time: when(data.lastAt, t('lang')) })}</span><span>{t('threadCreated', { time: when(data.createdAt, t('lang')) })}</span>
     </div>
     {data.evaluating && <p className="dt-banner">

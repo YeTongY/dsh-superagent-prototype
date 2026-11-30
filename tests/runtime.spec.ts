@@ -24,7 +24,8 @@ import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
-import { feishuChannel } from '../src/sources/feishu-trigger.ts'
+import { feishuChannel, feishuSourceId } from '../src/sources/feishu-trigger.ts'
+import { projectSourceId } from '../src/project-source.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
 import { IM_WORDS } from '../src/infra/text.ts'
 import { observePull, pullOf } from '../src/sources/github-pull.ts'
@@ -1023,6 +1024,104 @@ it('reports each setup problem where the operator fixes it, and checks the agent
   expect(next.configured()).toBe(true)
   expect(next.deployment.feishu).toBeUndefined()
   expect(next.feishuProblem).toMatchObject({ place: 'feishu', code: 'feishuUserIdentity', values: { mode: 'off' } })
+})
+
+it('isolates Feishu setup failures and rejects duplicate app identities and hashed Source mismatches', async () => {
+  await runtime.idle()
+  const id = feishuSourceId('cli_bot')
+  answers[`${OTHER()} auth status`] = JSON.stringify({ appId: 'cli_bot', brand: 'lark', identities: { bot: { status: 'ready' } } })
+  answers[`${OTHER()} config strict-mode`] = 'strict-mode: bot'
+  answers[`${OTHER()} api GET /open-apis/bot/v3/info --as bot --format ndjson`] = '{"bot":{"open_id":"ou_second","app_name":"Second Bot"}}'
+  runtime.setup.restore()
+  runtime.store.saveSettings(SettingsSchema.parse({ ...runtime.store.settings(), sources: { ...runtime.store.settings().sources,
+    [id]: { kind: 'feishu', enabled: true, config: { cli: OTHER() } } } }))
+  expect(await runtime.setup.run(runtime.store.settings())).toBe(true)
+  expect(runtime.deployment.feishuBots?.feishu?.appId).toBe('cli_bot')
+  expect(runtime.deployment.feishuBots?.[id]).toBeUndefined()
+  expect(runtime.feishuProblems[id]).toMatchObject({ code: 'feishuBotRepeated', values: { app: 'cli_bot', otherSource: 'feishu' } })
+  const state = await api('GET', 'state')
+  expect((state.body as { setup: unknown }).setup).toMatchObject({ feishuProblems: { [id]: { code: 'feishuBotRepeated' } },
+    accounts: { feishuBots: { feishu: { appId: 'cli_bot' } } } })
+
+  answers[`${OTHER()} auth status`] = JSON.stringify({ appId: 'cli_other', brand: 'lark', identities: { bot: { status: 'ready' } } })
+  runtime.setup.restore()
+  expect(await runtime.setup.run(runtime.store.settings())).toBe(true)
+  expect(runtime.feishuProblems[id]).toMatchObject({ code: 'feishuBotMismatch', values: { app: 'cli_other', source: id } })
+  expect(runtime.deployment.feishuBots?.feishu?.appId).toBe('cli_bot')
+})
+
+it('runs Feishu policy sync and label refresh with the requested bot account', async () => {
+  await runtime.idle()
+  const appId = 'cli_second', id = feishuSourceId(appId)
+  answers[`${OTHER()} auth status`] = JSON.stringify({ appId, brand: 'lark', identities: { bot: { status: 'ready' } } })
+  answers[`${OTHER()} config strict-mode`] = 'strict-mode: bot'
+  answers[`${OTHER()} api GET /open-apis/bot/v3/info --as bot --format ndjson`] = '{"bot":{"open_id":"ou_second","app_name":"Second Bot"}}'
+  const current = runtime.store.settings()
+  runtime.store.saveSettings(SettingsSchema.parse({ ...current,
+    sources: { ...current.sources, [id]: { kind: 'feishu', enabled: true, config: { cli: OTHER() } } },
+    policy: { ...current.policy, sources: { ...current.policy.sources, [id]: { allowed: [], syncChat: 'oc_second' } } },
+  }))
+  runtime.setup.restore()
+  expect(await runtime.setup.run(runtime.store.settings())).toBe(true)
+  const calls: { appId: string; args: string[] }[] = []
+  vi.spyOn(Commands.prototype, 'lark').mockImplementation(async function (this: Commands, args: string[]) {
+    calls.push({ appId: this.deployment.feishu?.appId ?? '', args })
+    return (args.includes('+chat-members-list')
+      ? { users: [{ member_id: 'ou_secondmember', name: 'Second Member' }], has_more: false }
+      : { chats: [{ chat_id: 'oc_second', name: 'Second Chat' }] }) as never
+  })
+  await expect(runtime.settings.sync(id)).resolves.toMatchObject({ allowed: [{ id: 'ou_secondmember', name: 'Second Member' }] })
+  await expect(runtime.settings.refreshLabels(id)).resolves.toEqual({ added: ['Second Chat'] })
+  expect(calls.map(call => [call.appId, call.args[1]])).toEqual([
+    ['cli_second', '+chat-members-list'], ['cli_second', '+chat-list'],
+  ])
+})
+
+it('routes two bots in one physical chat to distinct project Orchestrator Sessions', async () => {
+  await runtime.idle()
+  const otherProject = projectSourceId('github', 'github.com', 'acme/other')
+  const secondApp = 'cli_second', secondSource = feishuSourceId(secondApp)
+  answers[`${AGENT()} api repos/acme/other --jq {name: .full_name, push: .permissions.push}`] = '{"name":"acme/other","push":true}'
+  answers[`${OTHER()} auth status`] = JSON.stringify({ appId: secondApp, brand: 'lark', identities: { bot: { status: 'ready' } } })
+  answers[`${OTHER()} config strict-mode`] = 'strict-mode: bot'
+  answers[`${OTHER()} api GET /open-apis/bot/v3/info --as bot --format ndjson`] = '{"bot":{"open_id":"ou_second","app_name":"Second Bot"}}'
+  const current = runtime.store.settings()
+  runtime.store.saveSettings(SettingsSchema.parse({ ...current,
+    sources: { ...current.sources,
+      [otherProject]: { kind: 'github', enabled: true, config: { repository: 'acme/other', cli: AGENT() } },
+      feishu: { ...current.sources.feishu!, config: { cli: BOT(), chats: [
+        { chatId: 'oc_shared', projectSourceId: 'github', listen: 'all' },
+        { chatId: 'oc_second', projectSourceId: 'github', listen: 'all' },
+      ], directMessages: true } },
+      [secondSource]: { kind: 'feishu', enabled: true, config: { cli: OTHER(), chats: [
+        { chatId: 'oc_shared', projectSourceId: otherProject, listen: 'all' },
+      ], directMessages: true } },
+    },
+    policy: { ...current.policy, sources: { ...current.policy.sources,
+      feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT },
+      [secondSource]: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: '' },
+    } },
+  }))
+  runtime.setup.restore()
+  expect(await runtime.setup.run(runtime.store.settings())).toBe(true)
+  await runtime.sessions.ensureProjectOrchestrator(otherProject, directory, '编排 · acme/other')
+
+  const first = feishuTrigger({ message_id: 'om_first_bot', chat_id: 'oc_shared', chat_type: 'group', sender_id: MEMBER,
+    sender_type: 'user', content: '@bot-a update first', create_time: '1757376000000', mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+  const second = feishuTrigger({ message_id: 'om_second_bot', chat_id: 'oc_shared', chat_type: 'group', sender_id: MEMBER,
+    sender_type: 'user', content: '@bot-b update second', create_time: '1757376001000', mentions: [{ id: 'ou_second' }] },
+  'ou_second', secondApp, secondSource)!
+  expect(await receive(first)).toBe('stored')
+  expect(await receive(second)).toBe('stored')
+  const firstSession = projectOrchestratorSessionId('github'), secondSession = projectOrchestratorSessionId(otherProject)
+  expect(runtime.store.triggers.get(first.id)?.meta.projectSourceId).toBe('github')
+  expect(runtime.store.triggers.get(second.id)?.meta.projectSourceId).toBe(otherProject)
+  expect(first.threads[0]?.source).toBe('feishu')
+  expect(second.threads[0]?.source).toBe(secondSource)
+  expect(relays(firstSession).some(item => item.kind === 'candidate' && item.trigger_id === first.id)).toBe(true)
+  expect(relays(secondSession).some(item => item.kind === 'candidate' && item.trigger_id === second.id)).toBe(true)
+  expect(relays(firstSession).some(item => item.trigger_id === second.id)).toBe(false)
+  expect(relays(secondSession).some(item => item.trigger_id === first.id)).toBe(false)
 })
 
 it('reports a failure to write the agent environment as environmentFailed and leaves this process\'s environment as it was', async () => {

@@ -12,7 +12,7 @@ import { ConfigHistory, Field, Fields, SourceField, useBlockDraft, useSettings }
 import { actorName, errorText, healthText, localized, readableMarkers, reasonLabel, sourceLabel, valueLabel, when } from './text.ts'
 import { CheckSetupButton, Hint, LabelValue, LoadState, Section, SessionButton, SetupMessage, StatusHead, When } from './widgets.tsx'
 
-type FeishuChat = { chatId?: string; projectSourceId?: string; listen?: 'mentions' | 'all' }
+type FeishuChat = { chatId: string; projectSourceId?: string; listen?: 'mentions' | 'all' }
 
 function isRepoSource(source: SourceView): boolean {
   return source.kind === 'github' || source.kind === 'gitlab'
@@ -27,6 +27,34 @@ function sourceRepoPath(source: SourceView): string {
 
 function sourceScopeName(t: ReturnType<typeof usePanel>['t'], source: SourceView): string {
   return sourceRepoPath(source) || localized(t, source.title)
+}
+
+function configuredBotName(source: SourceView): string {
+  return typeof source.value.config.name === 'string' ? source.value.config.name.trim() : ''
+}
+
+function feishuBotName(t: ReturnType<typeof usePanel>['t'], source: SourceView, showResolvedName = true): string {
+  return configuredBotName(source) || (showResolvedName ? source.bot?.name : undefined)
+    || (source.id === 'feishu' ? localized(t, source.title) : source.id)
+}
+
+function channelDot(source: SourceView): 'done' | 'warning' | 'error' {
+  if (source.problem) return 'error'
+  if (!source.installed || !source.value.enabled || source.projectBindings?.some(binding => binding.problem)) return 'warning'
+  return 'done'
+}
+
+function feishuChats(source: SourceView): FeishuChat[] {
+  return Array.isArray(source.value.config.chats)
+    ? (source.value.config.chats as FeishuChat[]).filter(chat => typeof chat.chatId === 'string' && chat.chatId) : []
+}
+
+function feishuChatRepo(source: SourceView, chat: FeishuChat): string | undefined {
+  return chat.projectSourceId ?? source.projectBindings?.find(binding => binding.chat_id === chat.chatId && !binding.direct)?.project_source_id
+}
+
+function hasDirectBinding(source: SourceView, repoId: string): boolean {
+  return source.value.config.directMessages === true && source.value.config.directProjectSourceId === repoId
 }
 
 function orchestratorStateKey(item: ProjectOrchestratorView) {
@@ -65,11 +93,12 @@ function ProjectOrchestrators({ items }: { items: ProjectOrchestratorView[] }) {
   </Section>
 }
 
-function FeishuBindingProblems({ source, repoId }: { source: SourceView; repoId?: string }) {
+function FeishuBindingProblems({ sources, repoId }: { sources: SourceView[]; repoId?: string }) {
   const { t } = usePanel()
-  const problems = (source.projectBindings ?? []).filter(row => row.problem && (!repoId || row.project_source_id === repoId))
+  const problems = sources.flatMap(source => (source.projectBindings ?? []).filter(row => row.problem
+    && (!repoId || row.project_source_id === repoId)).map(row => ({ source, row })))
   if (!problems.length) return null
-  const problemLabel = (problem: NonNullable<(typeof problems)[number]['problem']>) => {
+  const problemLabel = (problem: NonNullable<(typeof problems)[number]['row']['problem']>) => {
     const keys = {
       project_not_bound: 'projectBindingNotBound', project_not_ready: 'projectBindingNotReady',
       project_unknown: 'projectBindingUnknown', project_binding_ambiguous: 'projectBindingAmbiguous',
@@ -79,11 +108,15 @@ function FeishuBindingProblems({ source, repoId }: { source: SourceView; repoId?
     return t(keys[problem])
   }
   return <Section title={t('feishuProjectBindingsTitle')} count={problems.length} hint={t('feishuProjectBindingsHint')}>
-    <ul className="dt-list">{problems.map(row => <li key={row.chat_id} className="dt-row">
+    <ul className="dt-list">{problems.map(({ source, row }) => <li key={`${source.id}:${row.chat_id}`} className="dt-row">
       <Dot state="warning" />
       <div className="dt-row-main">
-        <div className="dt-row-title"><span>{row.chat_name}</span><span className="dt-mono dt-hint">{row.chat_id}</span></div>
+        <div className="dt-row-title">
+          <span>{row.direct ? t('feishuDirectChat') : row.chat_name}</span>
+          {!row.direct && <span className="dt-mono dt-hint">{row.chat_id}</span>}
+        </div>
         <div className="dt-row-meta">
+          {repoId && <LabelValue label={t('feishuBot')} value={feishuBotName(t, source)} />}
           {!repoId && row.project_label && <LabelValue label={t('projectBindingProject')} value={row.project_label} />}
           <Tag tone="warning">{problemLabel(row.problem!)}</Tag>
         </div>
@@ -167,6 +200,57 @@ function AddProjectModal({ open, onClose, onAdded }: {
   </Modal>
 }
 
+function AddFeishuBotModal({ open, onClose, onAdded }: {
+  open: boolean; onClose: () => void; onAdded: (created: { id: string; restarting: boolean }) => Promise<void>
+}) {
+  const { t, call } = usePanel()
+  const [name, setName] = useState('')
+  const [cli, setCli] = useState('lark-cli')
+  const [configDir, setConfigDir] = useState('')
+  const [dataDir, setDataDir] = useState('')
+  const [enabled, setEnabled] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  const close = () => {
+    if (busy) return
+    setError(undefined)
+    onClose()
+  }
+  const submit = async (event: FormEvent) => {
+    event.preventDefault(); setBusy(true); setError(undefined)
+    try {
+      const config = { ...(name.trim() ? { name: name.trim() } : {}), cli: cli.trim(),
+        ...(configDir.trim() ? { configDir: configDir.trim() } : {}), ...(dataDir.trim() ? { dataDir: dataDir.trim() } : {}) }
+      const result = await call('POST feishu-bots', { body: { config, enabled } })
+      await onAdded({ id: result.id, restarting: result.restarting })
+      setName(''); setCli('lark-cli'); setConfigDir(''); setDataDir(''); setEnabled(true); onClose()
+    } catch (failure) { setError(errorText(failure)) }
+    finally { setBusy(false) }
+  }
+  return <Modal open={open} onClose={close} title={t('addFeishuBotTitle')} closeLabel={t('close')}>
+    <form className="dt-form" onSubmit={event => { void submit(event) }}>
+      <Hint>{t('addFeishuBotHint')}</Hint>
+      <Field label={t('addFeishuBotName')}>
+        <Input placeholder={t('addFeishuBotNamePlaceholder')} value={name} onChange={event => setName(event.target.value)} />
+      </Field>
+      <Field label={t('addFeishuBotCli')}>
+        <Input required spellCheck={false} placeholder="lark-cli" value={cli} onChange={event => setCli(event.target.value)} />
+      </Field>
+      <Field label={t('addFeishuBotConfigDir')}>
+        <Input spellCheck={false} placeholder="/srv/superagent/lark/bot-a/config" value={configDir} onChange={event => setConfigDir(event.target.value)} />
+      </Field>
+      <Field label={t('addFeishuBotDataDir')}>
+        <Input spellCheck={false} placeholder="/srv/superagent/lark/bot-a/data" value={dataDir} onChange={event => setDataDir(event.target.value)} />
+      </Field>
+      <div className="dt-switch-row"><div className="dt-field-head">{t('addFeishuBotEnableNow')}</div>
+        <Switch checked={enabled} onChange={setEnabled} label={t('addFeishuBotEnableNow')} /></div>
+      {error && <p className="dt-error" role="alert">{error}</p>}
+      <div className="dt-actions dt-modal-actions"><Button variant="ghost" disabled={busy} onClick={close}>{t('cancel')}</Button>
+        <Button variant="primary" type="submit" disabled={busy}>{t('addFeishuBotSubmit')}</Button></div>
+    </form>
+  </Modal>
+}
+
 function SourceCard({ source, focus, inScope }: { source: SourceView; focus: boolean; inScope?: boolean }) {
   const { t, call } = usePanel()
   const { running } = usePanelData()
@@ -180,7 +264,7 @@ function SourceCard({ source, focus, inScope }: { source: SourceView; focus: boo
   const isRepo = isRepoSource(source)
   const savedRepo = typeof saved.config.repository === 'string' ? saved.config.repository.trim() : ''
   const draftRepo = typeof value.config.repository === 'string' ? value.config.repository.trim() : ''
-  const repoSubtitle = sourceRepoPath(source)
+  const subtitle = source.kind === 'feishu' ? configuredBotName(source) || source.bot?.name : sourceRepoPath(source)
   const unconfigured = isRepo && !savedRepo && !draftRepo
   const collapsible = unconfigured && !problem && !focus && !inScope
   const [expanded, setExpanded] = useState(() => !collapsible)
@@ -194,14 +278,16 @@ function SourceCard({ source, focus, inScope }: { source: SourceView; focus: boo
     labels={source.labels}
     refreshLabels={refreshLabels} fact={spec.type === 'fact' || !changed(spec.key) ? source.facts[spec.key] : undefined}
     onChange={next => draft.edit({ ...value, config: { ...value.config, [spec.key]: next } })} />
-  const advanced = source.fields.filter(spec => spec.advanced)
+  const fields = source.kind === 'feishu' && value.config.directMessages !== true && !value.config.directProjectSourceId
+    ? source.fields.filter(spec => spec.key !== 'directProjectSourceId') : source.fields
+  const advanced = fields.filter(spec => spec.advanced)
   return <form id={`dt-source-${source.id}`} className="dt-card" onSubmit={event => { void draft.submit(event) }}>
     <Fields disabled={draft.busy}>
       <div className="dt-card-head">
         <div className="dt-row-main">
           <div className="dt-row-title">
             <span className="dt-card-title">{localized(t, source.title)}</span>
-            {repoSubtitle && <span className="dt-card-sub">{repoSubtitle}</span>}
+            {subtitle && <span className="dt-card-sub">{subtitle}</span>}
             {unconfigured && <Tag tone="neutral">{t('sourceUnconfigured')}</Tag>}
             {description && <InfoTip text={description} />}
             {!source.installed && <Tag tone="warning">{t('sourceNotInstalled')}</Tag>}
@@ -217,8 +303,8 @@ function SourceCard({ source, focus, inScope }: { source: SourceView; focus: boo
         <p className="dt-error" role="status"><SetupMessage problem={problem} lead /></p><CheckSetupButton />
       </div>}
       {!source.installed && <Hint>{t('sourceNotInstalledHint')}</Hint>}
-      {source.installed && expanded && source.fields.filter(spec => !spec.advanced).map(field)}
-      {source.installed && expanded && source.kind === 'feishu' && <FeishuBindingProblems source={source} />}
+      {source.installed && expanded && fields.filter(spec => !spec.advanced).map(field)}
+      {source.installed && expanded && source.kind === 'feishu' && <FeishuBindingProblems sources={[source]} />}
       {source.installed && expanded && advanced.length > 0 && <DisclosureRow icon={<Icon name="settings" />} title={t('advanced')} open={advancedOpen}
         onToggle={() => setAdvancedOpen(!advancedOpen)}>
         <div className="dt-disclosure-body">{advanced.map(field)}</div>
@@ -259,161 +345,140 @@ function RepoOrchestratorCard({ source, repoName }: { source: SourceView; repoNa
   </div>
 }
 
-function RepoFeishuCard({ repoSource, feishuSource, allSources, onSelectScope }: {
-  repoSource: SourceView; feishuSource?: SourceView; allSources: SourceView[]; onSelectScope: (id: string) => void
+function RepoFeishuCard({ repoSource, feishuSources, allSources, onSelectScope }: {
+  repoSource: SourceView; feishuSources: SourceView[]; allSources: SourceView[]; onSelectScope: (id: string) => void
 }) {
   const { t, call, notify, restart } = usePanel()
   const { reload } = useSettings()
+  const available = feishuSources.filter(source => source.installed && source.value.enabled && !source.problem)
+  const [botId, setBotId] = useState(available[0]?.id ?? '')
   const [selectedChat, setSelectedChat] = useState('')
   const [manualChatId, setManualChatId] = useState('')
   const [listen, setListen] = useState<'mentions' | 'all'>('mentions')
   const [busy, setBusy] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [bindError, setBindError] = useState<string>()
-
-  const rawChats = Array.isArray(feishuSource?.value.config.chats)
-    ? (feishuSource.value.config.chats as FeishuChat[]).filter(chat => typeof chat.chatId === 'string' && chat.chatId)
-    : []
-  const bindingMap = new Map((feishuSource?.projectBindings ?? []).map(binding => [binding.chat_id, binding]))
-  const boundToRepo = (chat: FeishuChat) => {
-    const id = chat.chatId ?? ''
-    return chat.projectSourceId === repoSource.id || bindingMap.get(id)?.project_source_id === repoSource.id
+  const selectedBot = available.find(source => source.id === botId)
+  const fallbackBotId = available[0]?.id ?? ''
+  const selectBot = (id: string) => {
+    setBotId(id); setSelectedChat(''); setManualChatId(''); setBindError(undefined)
   }
-  const boundChats = rawChats.filter(boundToRepo)
-  const otherRepoLabel = (id: string | undefined) => {
+  useEffect(() => {
+    if (!selectedBot && botId !== fallbackBotId) selectBot(fallbackBotId)
+  }, [selectedBot, botId, fallbackBotId])
+  const chatRows = feishuSources.flatMap(source => feishuChats(source).filter(chat => feishuChatRepo(source, chat) === repoSource.id)
+    .map(chat => ({ source, chat })))
+  const directBots = feishuSources.filter(source => hasDirectBinding(source, repoSource.id))
+  const repoLabel = (id?: string) => {
     if (!id || id === repoSource.id) return undefined
     const target = allSources.find(source => source.id === id)
     return target ? sourceScopeName(t, target) : id
   }
-  const knownChoices = feishuSource
-    ? Object.entries(feishuSource.labels)
-      .filter(([chatId]) => !boundChats.some(chat => chat.chatId === chatId))
-      .map(([chatId, name]) => {
-        const current = rawChats.find(chat => chat.chatId === chatId)
-        const owner = otherRepoLabel(current?.projectSourceId ?? bindingMap.get(chatId)?.project_source_id)
-        return { chatId, name: name || chatId, owner }
-      })
-    : []
-
-  const saveFeishuChats = async (nextChats: FeishuChat[], toastKey: 'repoFeishuBoundSaved' | 'repoFeishuUnboundSaved') => {
-    if (!feishuSource) return
+  const currentChats = selectedBot ? feishuChats(selectedBot) : []
+  const botConflicts = new Map<string, string[]>()
+  for (const { source, chat } of chatRows) {
+    if (source.id === selectedBot?.id) continue
+    botConflicts.set(chat.chatId, [...(botConflicts.get(chat.chatId) ?? []), feishuBotName(t, source)])
+  }
+  const conflictFor = (chatId: string) => {
+    const bots = botConflicts.get(chatId)
+    return bots?.length ? t('repoFeishuBotConflict', { bot: bots.join(t('listSeparator')) }) : undefined
+  }
+  const choices = selectedBot ? Object.entries(selectedBot.labels).flatMap(([chatId, name]) => {
+    const chat = currentChats.find(item => item.chatId === chatId)
+    const ownerId = feishuChatRepo(selectedBot, chat ?? { chatId })
+    if (ownerId === repoSource.id) return []
+    const owner = repoLabel(ownerId)
+    const conflict = conflictFor(chatId)
+    const details = [...(owner ? [t('repoFeishuBoundOther', { repo: owner })] : []), ...(conflict ? [conflict] : [])]
+    return [{ chatId, conflict, label: details.length ? t('withParentheses', { text: name || chatId,
+      detail: details.join(t('listSeparator')) }) : name || chatId }]
+  }) : []
+  const save = async (source: SourceView, chats: FeishuChat[],
+    toastKey: 'repoFeishuBoundSaved' | 'repoFeishuUnboundSaved'): Promise<boolean> => {
     setBusy(true); setBindError(undefined)
     try {
-      const result = await call('PUT settings/:block', {
-        block: `source:${feishuSource.id}`,
-        body: { value: { enabled: feishuSource.value.enabled, config: { ...feishuSource.value.config, chats: nextChats } }, revision: feishuSource.revision },
-      })
+      const result = await call('PUT settings/:block', { block: `source:${source.id}`, body: {
+        value: { enabled: source.value.enabled, config: { ...source.value.config, chats } }, revision: source.revision } })
       if (result.restarting) restart()
-      await reload()
-      notify(t(toastKey))
+      await reload(); notify(t(toastKey))
+      return true
     } catch (failure) {
       setBindError(errorText(failure))
-    } finally {
-      setBusy(false)
-    }
+      return false
+    } finally { setBusy(false) }
   }
-
-  const targetChatId = (knownChoices.length === 0 || selectedChat === '__manual__' ? manualChatId : selectedChat).trim()
-  const bindChat = async () => {
-    if (!targetChatId) return
-    const existingIndex = rawChats.findIndex(chat => chat.chatId === targetChatId)
-    const nextEntry: FeishuChat = { chatId: targetChatId, projectSourceId: repoSource.id, listen }
-    const nextChats = existingIndex >= 0
-      ? rawChats.map((chat, index) => index === existingIndex ? nextEntry : chat)
-      : [...rawChats, nextEntry]
-    await saveFeishuChats(nextChats, 'repoFeishuBoundSaved')
-    setSelectedChat('')
-    setManualChatId('')
+  const targetChatId = (choices.length === 0 || selectedChat === '__manual__' ? manualChatId : selectedChat).trim()
+  const bind = async () => {
+    if (!selectedBot || !targetChatId) return
+    const conflict = conflictFor(targetChatId)
+    if (conflict) { setBindError(conflict); return }
+    const next: FeishuChat = { chatId: targetChatId, projectSourceId: repoSource.id, listen }
+    const index = currentChats.findIndex(chat => chat.chatId === targetChatId)
+    const saved = await save(selectedBot, index < 0 ? [...currentChats, next] : currentChats.map((chat, i) => i === index ? next : chat),
+      'repoFeishuBoundSaved')
+    if (saved) { setSelectedChat(''); setManualChatId('') }
   }
-  const updateListen = async (chatId: string, nextListen: 'mentions' | 'all') => {
-    const nextChats = rawChats.map(chat => chat.chatId === chatId ? { ...chat, projectSourceId: repoSource.id, listen: nextListen } : chat)
-    await saveFeishuChats(nextChats, 'repoFeishuBoundSaved')
-  }
-  const unbindChat = async (chatId: string) => {
-    await saveFeishuChats(rawChats.filter(chat => chat.chatId !== chatId), 'repoFeishuUnboundSaved')
-  }
-  const refreshChats = async () => {
-    if (!feishuSource) return
+  const refresh = async () => {
+    if (!selectedBot) return
     setRefreshing(true); setBindError(undefined)
     try {
-      const { added } = await call('POST sources/:id/labels', { id: feishuSource.id })
-      await reload()
+      const { added } = await call('POST sources/:id/labels', { id: selectedBot.id }); await reload()
       notify(added.length ? t('labelsAdded', { names: added.join('、') }) : t('labelsCurrent'))
-    } catch (failure) {
-      notify(t('labelsFailed', { error: errorText(failure) }))
-    } finally {
-      setRefreshing(false)
-    }
+    } catch (failure) { setBindError(errorText(failure)) }
+    finally { setRefreshing(false) }
   }
-
-  const botUnavailable = !feishuSource || !feishuSource.installed || !feishuSource.value.enabled || !!feishuSource.problem
+  const manageBot = selectedBot ?? feishuSources[0]
+  const setupBot = feishuSources.find(source => source.installed)
   return <div className="dt-card">
-    <div className="dt-card-head">
-      <div className="dt-row-main">
-        <div className="dt-row-title">
-          <span className="dt-card-title">{t('repoFeishuTitle')}</span>
-          {boundChats.length > 0 && <span className="dt-count">{boundChats.length}</span>}
-        </div>
-      </div>
-      {feishuSource && <Button variant="ghost" size="sm" onClick={() => onSelectScope(feishuSource.id)}>{t('repoFeishuManageGlobal')}</Button>}
-    </div>
+    <div className="dt-card-head"><div className="dt-row-main"><div className="dt-row-title"><span className="dt-card-title">{t('repoFeishuTitle')}</span>
+      {chatRows.length > 0 && <span className="dt-count">{chatRows.length}</span>}</div></div>
+      {manageBot && <Button variant="ghost" size="sm" onClick={() => onSelectScope(manageBot.id)}>{t('repoFeishuManageGlobal')}</Button>}</div>
     <Hint>{t('repoFeishuHint')}</Hint>
-    {botUnavailable ? <div className="dt-row-buttons">
-      <p className={!feishuSource?.value.enabled ? 'dt-hint' : 'dt-error'}>
-        {t(!feishuSource ? 'repoFeishuNeedBot' : !feishuSource.installed ? 'sourceNotInstalledHint' : !feishuSource.value.enabled ? 'repoFeishuNeedBot' : 'problemSetupFeishu')}
-      </p>
-      {feishuSource?.installed && <Button variant="outline" size="sm" onClick={() => onSelectScope(feishuSource.id)}>
-        {t('repoFeishuSetupBot')}
-      </Button>}
-    </div> : <>
-      {boundChats.length > 0 ? <ul className="dt-list">{boundChats.map(chat => {
-        const id = chat.chatId!
-        const name = feishuSource.labels[id] || id
-        const mode = chat.listen === 'all' ? 'all' : 'mentions'
-        return <li key={id} className="dt-row">
-          <Dot state={bindingMap.get(id)?.problem ? 'warning' : 'done'} />
-          <div className="dt-row-main">
-            <div className="dt-row-title">
-              <span>{name}</span>
-              {name !== id && <span className="dt-mono dt-hint">{id}</span>}
-            </div>
-          </div>
-          <div className="dt-row-actions">
-            <select className="dt-select dt-inline-select" aria-label={t('repoFeishuListenLabel', { name })} value={mode}
-              disabled={busy} onChange={event => { void updateListen(id, event.target.value as 'mentions' | 'all') }}>
-              <option value="mentions">{t('repoFeishuListenMentions')}</option>
-              <option value="all">{t('repoFeishuListenAll')}</option>
-            </select>
-            <Button variant="ghost" size="sm" disabled={busy} onClick={() => { void unbindChat(id) }}>{t('repoFeishuUnbind')}</Button>
-          </div>
-        </li>
-      })}</ul> : <Hint>{t('repoFeishuEmpty')}</Hint>}
-      <FeishuBindingProblems source={feishuSource} repoId={repoSource.id} />
-      <div className="dt-repo-bind-row">
-        {knownChoices.length > 0 && <select className="dt-select" aria-label={t('repoFeishuBindChat')} value={selectedChat}
-          disabled={busy} onChange={event => setSelectedChat(event.target.value)}>
-          <option value="">{t('repoFeishuBindChat')}</option>
-          {knownChoices.map(choice => <option key={choice.chatId} value={choice.chatId}>
-            {choice.owner ? `${choice.name}（${t('repoFeishuBoundOther', { repo: choice.owner })}）` : choice.name}
-          </option>)}
-          <option value="__manual__">{t('repoFeishuManualInput')}</option>
-        </select>}
-        {(knownChoices.length === 0 || selectedChat === '__manual__') && <Input spellCheck={false}
-          aria-label={t('repoFeishuChatIdInput')} placeholder={t('repoFeishuChatIdPlaceholder')}
-          value={manualChatId} disabled={busy} onChange={event => setManualChatId(event.target.value)} />}
-        <select className="dt-select dt-inline-select" aria-label={t('repoFeishuNewListen')} value={listen}
-          disabled={busy} onChange={event => setListen(event.target.value as 'mentions' | 'all')}>
-          <option value="mentions">{t('repoFeishuListenMentions')}</option>
-          <option value="all">{t('repoFeishuListenAll')}</option>
-        </select>
-        <Button variant="outline" size="sm" disabled={busy || !targetChatId} onClick={() => { void bindChat() }}>
-          {t('repoFeishuBindSubmit')}
-        </Button>
-        <Button variant="ghost" size="sm" icon={<Icon name="refresh" />} className={refreshing ? 'dt-btn-busy' : undefined}
-          disabled={busy || refreshing} onClick={() => { void refreshChats() }}>{t('repoFeishuRefreshChats')}</Button>
-      </div>
-      {bindError && <p className="dt-error" role="alert">{bindError}</p>}
-    </>}
+    {chatRows.length ? <ul className="dt-list">{chatRows.map(({ source, chat }) => {
+      const id = chat.chatId
+      const binding = source.projectBindings?.find(row => row.chat_id === id && !row.direct)
+      const name = source.labels[id] || id
+      return <li key={`${source.id}:${id}`} className="dt-row"><Dot state={binding?.problem ? 'warning' : 'done'} />
+        <div className="dt-row-main"><div className="dt-row-title"><span>{name}</span><span className="dt-mono dt-hint">{id}</span></div>
+          <div className="dt-row-meta">
+            <LabelValue label={t('feishuBot')} value={<button type="button" className="dt-textlink dt-inline-btn"
+              onClick={() => onSelectScope(source.id)}>{feishuBotName(t, source)}</button>} />
+            {binding?.problem && <Tag tone="warning">{t('repoFeishuBindingWarning')}</Tag>}
+          </div></div>
+        <div className="dt-row-actions"><select className="dt-select dt-inline-select" aria-label={t('repoFeishuListenLabel', { name })} value={chat.listen === 'all' ? 'all' : 'mentions'}
+          disabled={busy} onChange={event => { const rows = feishuChats(source).map(item => item.chatId === id
+            ? { ...item, projectSourceId: repoSource.id, listen: event.target.value as 'mentions' | 'all' } : item); void save(source, rows, 'repoFeishuBoundSaved') }}>
+          <option value="mentions">{t('repoFeishuListenMentions')}</option><option value="all">{t('repoFeishuListenAll')}</option></select>
+          <Button variant="ghost" size="sm" disabled={busy} onClick={() => { void save(source, feishuChats(source).filter(item => item.chatId !== id), 'repoFeishuUnboundSaved') }}>{t('repoFeishuUnbind')}</Button></div>
+      </li>
+    })}</ul> : available.length > 0 && <Hint>{t('repoFeishuEmpty')}</Hint>}
+    {directBots.length > 0 && <Section title={t('repoFeishuDirectTitle')} count={directBots.length}>
+      <div className="dt-actions">{directBots.map(source => <Button key={source.id} variant="outline" size="sm"
+        icon={<Dot state={channelDot(source)} />} onClick={() => onSelectScope(source.id)}>{feishuBotName(t, source)}</Button>)}</div>
+    </Section>}
+    <FeishuBindingProblems sources={feishuSources} repoId={repoSource.id} />
+    {available.length > 0 && <div className="dt-repo-bind-row">
+      {available.length > 1 && <select className="dt-select" aria-label={t('repoFeishuSelectBot')} value={botId} disabled={busy || refreshing}
+        onChange={event => selectBot(event.target.value)}>
+        {available.map(source => <option key={source.id} value={source.id}>{feishuBotName(t, source)}</option>)}</select>}
+      {choices.length > 0 && <select className="dt-select" aria-label={t('repoFeishuBindChat')} value={selectedChat} disabled={busy} onChange={event => setSelectedChat(event.target.value)}>
+        <option value="">{t('repoFeishuBindChat')}</option>{choices.map(choice => <option key={choice.chatId} value={choice.chatId}
+          disabled={!!choice.conflict}>{choice.label}</option>)}
+        <option value="__manual__">{t('repoFeishuManualInput')}</option></select>}
+      {(choices.length === 0 || selectedChat === '__manual__') && <Input spellCheck={false} aria-label={t('repoFeishuChatIdInput')}
+        placeholder={t('repoFeishuChatIdPlaceholder')} value={manualChatId} disabled={busy} onChange={event => setManualChatId(event.target.value)} />}
+      <select className="dt-select dt-inline-select" aria-label={t('repoFeishuNewListen')} value={listen} disabled={busy}
+        onChange={event => setListen(event.target.value as 'mentions' | 'all')}><option value="mentions">{t('repoFeishuListenMentions')}</option><option value="all">{t('repoFeishuListenAll')}</option></select>
+      <Button variant="outline" size="sm" disabled={busy || !selectedBot || !targetChatId} onClick={() => { void bind() }}>{t('repoFeishuBindSubmit')}</Button>
+      <Button variant="ghost" size="sm" icon={<Icon name="refresh" />} className={refreshing ? 'dt-btn-busy' : undefined} disabled={busy || refreshing || !selectedBot}
+        onClick={() => { void refresh() }}>{t('repoFeishuRefreshChats')}</Button>
+    </div>}
+    {!available.length && <div className="dt-actions">
+      <Hint>{t('repoFeishuNeedBot')}</Hint>
+      {setupBot && <Button variant="outline" size="sm" onClick={() => onSelectScope(setupBot.id)}>{t('repoFeishuSetupBot')}</Button>}
+    </div>}
+    {bindError && <p className="dt-error" role="alert">{bindError}</p>}
   </div>
 }
 
@@ -460,10 +525,47 @@ function SetupGuide() {
   </div>
 }
 
+function FeishuBotInfo({ source, repos, onSelectScope }: {
+  source: SourceView; repos: SourceView[]; onSelectScope: (id: string) => void
+}) {
+  const { t } = usePanel()
+  const { bot } = source
+  const linkedRepos = new Map<string, { chats: number; direct: boolean }>()
+  for (const binding of source.projectBindings ?? []) {
+    const id = binding.project_source_id
+    if (!id) continue
+    const summary = linkedRepos.get(id) ?? { chats: 0, direct: false }
+    if (binding.direct) summary.direct = true
+    else summary.chats++
+    linkedRepos.set(id, summary)
+  }
+  if (!bot && !linkedRepos.size) return null
+  return <div className="dt-card">
+    {bot && <div className="dt-row-meta">
+      <LabelValue label={t('feishuAppId')} value={<span className="dt-mono">{bot.appId}</span>} />
+      <LabelValue label={t('feishuOpenId')} value={<span className="dt-mono">{bot.botId}</span>} />
+    </div>}
+    {linkedRepos.size > 0 && <div className="dt-actions">
+      <span className="dt-hint">{t('feishuLinkedRepos')}</span>
+      {[...linkedRepos].map(([id, { chats, direct }]) => {
+        const repo = repos.find(item => item.id === id)
+        const summary = <>
+          {chats > 0 && <Tag tone="info">{t('repoScopeChatCount', { count: chats })}</Tag>}
+          {direct && <Tag tone="quiet">{t('feishuDirectChat')}</Tag>}
+        </>
+        return repo ? <Button key={id} variant="outline" size="sm" onClick={() => onSelectScope(id)}>
+          {sourceScopeName(t, repo)}{summary}
+        </Button> : <span key={id} className="dt-row-meta">{id}{summary}</span>
+      })}
+    </div>}
+  </div>
+}
+
 export function SourceSettings({ focus }: { focus?: string }) {
   const { t, notify, restart } = usePanel()
   const { settings: { sources, project_orchestrators }, reload } = useSettings()
   const [addOpen, setAddOpen] = useState(false)
+  const [addBotOpen, setAddBotOpen] = useState(false)
   const [showTemplates, setShowTemplates] = useState(false)
 
   const repos = sources.filter(isRepoSource)
@@ -482,22 +584,14 @@ export function SourceSettings({ focus }: { focus?: string }) {
   }, [selectedId, sources, defaultScope])
 
   const current = sources.find(source => source.id === selectedId) ?? visibleRepos[0] ?? channels[0]
-  const feishuSource = channels.find(source => source.kind === 'feishu') ?? channels[0]
-  const feishuChats = Array.isArray(feishuSource?.value.config.chats)
-    ? (feishuSource.value.config.chats as FeishuChat[]) : []
-  const feishuBindings = new Map((feishuSource?.projectBindings ?? []).map(item => [item.chat_id, item.project_source_id]))
-  const chatCountForRepo = (repoId: string) => feishuChats.filter(chat =>
-    chat.projectSourceId === repoId || (chat.chatId ? feishuBindings.get(chat.chatId) === repoId : false)).length
+  const feishuSources = channels.filter(source => source.kind === 'feishu')
+  const chatCountForRepo = (repoId: string) => feishuSources.reduce((count, source) => count + feishuChats(source)
+    .filter(chat => feishuChatRepo(source, chat) === repoId).length, 0)
   const orchestratorMap = new Map((project_orchestrators ?? []).map(item => [item.project_source_id, item]))
   const repoDot = (source: SourceView): 'done' | 'ongoing' | 'warning' | 'error' => {
     if (source.problem) return 'error'
     if (!sourceRepoPath(source) || !source.value.enabled) return 'warning'
     return orchestratorDotState(orchestratorMap.get(source.id))
-  }
-  const channelDot = (source: SourceView): 'done' | 'warning' | 'error' => {
-    if (source.problem) return 'error'
-    if (!source.value.enabled || (source.projectBindings ?? []).some(item => item.problem)) return 'warning'
-    return 'done'
   }
   const currentIsRepo = !!current && isRepoSource(current)
   const currentRepoName = current ? sourceScopeName(t, current) : ''
@@ -508,6 +602,7 @@ export function SourceSettings({ focus }: { focus?: string }) {
         <p className="dt-hint">{t('repoScopeSubheading')}</p>
       </div>
       <div className="dt-actions">
+        <Button variant="outline" size="sm" icon={<Icon name="plus" />} onClick={() => setAddBotOpen(true)}>{t('addFeishuBot')}</Button>
         {configuredRepos.length > 0 && unconfiguredRepos.length > 0 && <Button variant="ghost" size="sm"
           onClick={() => setShowTemplates(!showTemplates)}>
           {t(showTemplates ? 'repoHideTemplates' : 'repoShowTemplates', { count: unconfiguredRepos.length })}
@@ -519,6 +614,7 @@ export function SourceSettings({ focus }: { focus?: string }) {
     <div className="dt-scope-bar" role="tablist" aria-label={t('repoScopeListLabel')}>
       {visibleRepos.map(source => {
         const count = chatCountForRepo(source.id)
+        const direct = feishuSources.some(bot => hasDirectBinding(bot, source.id))
         const name = sourceScopeName(t, source)
         const unconfigured = !sourceRepoPath(source)
         return <button key={source.id} type="button" role="tab" aria-selected={current?.id === source.id}
@@ -527,15 +623,22 @@ export function SourceSettings({ focus }: { focus?: string }) {
           <span className="dt-scope-tab-name">{unconfigured ? `${localized(t, source.title)}（${t('sourceUnconfigured')}）` : name}</span>
           {!unconfigured && <Tag tone="neutral">{source.kind === 'gitlab' ? 'GitLab' : 'GitHub'}</Tag>}
           {count > 0 && <Tag tone="info">{t('repoScopeChatCount', { count })}</Tag>}
+          {direct && <Tag tone="quiet">{t('feishuDirectChat')}</Tag>}
         </button>
       })}
       {visibleRepos.length > 0 && channels.length > 0 && <span className="dt-scope-divider" aria-hidden />}
-      {channels.map(source => <button key={source.id} type="button" role="tab" aria-selected={current?.id === source.id}
-        className="dt-scope-tab" onClick={() => setSelectedId(source.id)}>
-        <Dot state={channelDot(source)} />
-        <span className="dt-scope-tab-name">{localized(t, source.title)}</span>
-        <Tag tone="quiet">{t('repoScopeSharedBadge')}</Tag>
-      </button>)}
+      {channels.map(source => {
+        const isFeishu = source.kind === 'feishu'
+        const count = isFeishu ? feishuChats(source).filter(chat => feishuChatRepo(source, chat)).length : 0
+        return <button key={source.id} type="button" role="tab" aria-selected={current?.id === source.id}
+          className="dt-scope-tab" onClick={() => setSelectedId(source.id)}>
+          <Dot state={channelDot(source)} />
+          <span className="dt-scope-tab-name">{isFeishu ? feishuBotName(t, source, source.id !== 'feishu' || feishuSources.length > 1)
+            : localized(t, source.title)}</span>
+          {count > 0 && <Tag tone="info">{t('repoScopeChatCount', { count })}</Tag>}
+          <Tag tone="quiet">{t(isFeishu ? 'feishuBot' : 'repoScopeSharedBadge')}</Tag>
+        </button>
+      })}
     </div>
     {current && currentIsRepo && <div className="dt-form">
       <div className="dt-scope-banner">
@@ -544,17 +647,18 @@ export function SourceSettings({ focus }: { focus?: string }) {
         <span className="dt-hint">{t('repoScopeBannerHint')}</span>
       </div>
       <RepoOrchestratorCard source={current} repoName={currentRepoName} />
-      <RepoFeishuCard repoSource={current} feishuSource={feishuSource} allSources={sources} onSelectScope={setSelectedId} />
-      <SourceCard key={current.id} source={current} focus={focus === current.id} inScope />
+      <RepoFeishuCard key={current.id} repoSource={current} feishuSources={feishuSources} allSources={sources} onSelectScope={setSelectedId} />
+      <SourceCard key={`source-${current.id}`} source={current} focus={focus === current.id} inScope />
       {current.installed && current.policy && <RepoPolicyCard key={`policy-${current.id}`} source={current}
         titleKey="repoPolicyTitle" hintKey="repoPolicyHint" />}
     </div>}
     {current && !currentIsRepo && <div className="dt-form">
       <div className="dt-scope-banner">
-        <Tag tone="neutral">{t('repoScopeSharedBadge')}</Tag>
-        <strong>{localized(t, current.title)}</strong>
+        <Tag tone="neutral">{t(current.kind === 'feishu' ? 'feishuBot' : 'repoScopeSharedBadge')}</Tag>
+        <strong>{current.kind === 'feishu' ? feishuBotName(t, current) : localized(t, current.title)}</strong>
         <span className="dt-hint">{t('feishuScopeBannerHint')}</span>
       </div>
+      {current.kind === 'feishu' && <FeishuBotInfo source={current} repos={repos} onSelectScope={setSelectedId} />}
       <SourceCard key={current.id} source={current} focus={focus === current.id} inScope />
       {current.installed && current.policy && <RepoPolicyCard key={`policy-${current.id}`} source={current}
         titleKey="feishuPolicyTitle" hintKey="feishuPolicyHint" />}
@@ -564,6 +668,9 @@ export function SourceSettings({ focus }: { focus?: string }) {
       notify(t(restarting ? 'savedRestarting' : 'saved'))
       if (restarting) restart()
       await reload()
+    }} />
+    <AddFeishuBotModal open={addBotOpen} onClose={() => setAddBotOpen(false)} onAdded={async ({ id, restarting }) => {
+      setSelectedId(id); notify(t(restarting ? 'savedRestarting' : 'saved')); if (restarting) restart(); await reload()
     }} />
     <ConfigHistory blocks={['source:', 'policy']} />
   </div>
@@ -594,13 +701,14 @@ function DroppedReplies({ items }: { items: DroppedReply[] }) {
     </div>
   </DisclosureRow>
 }
-function SourceRow({ source, repo }: { source: SourceStatusRow; repo?: string }) {
+function SourceRow({ source, repo, distinguishBots }: { source: SourceStatusRow; repo?: string; distinguishBots?: boolean }) {
   const { t, navigate } = usePanel()
   const { setup } = usePanelData()
   const [filteredOpen, setFilteredOpen] = useState(false)
   const { problem, dropped } = source
   const { dot, label: state } = sourceMark(t, source.state)
   const { received, filtered, lastAt } = source.stats
+  const subtitle = source.subtitle || (distinguishBots ? source.id : '')
   // Omit healthy parts and suppress per-part notes when a setup problem already explains why the Source is stopped.
   const notes = source.enabled && !problem && !setup?.problem ? source.health.filter(item => item.state === 'error'
     || item.state === 'paused') : []
@@ -609,6 +717,7 @@ function SourceRow({ source, repo }: { source: SourceStatusRow; repo?: string })
     <div className="dt-row-main">
       <div className="dt-row-title">
         <span className="dt-row-name">{localized(t, source.title)}</span>
+        {subtitle && <span className="dt-card-sub">{subtitle}</span>}
         {repo && <span className="dt-card-sub">{repo}</span>}
         <span className="dt-status-text" data-state={dot}>{state}</span>
       </div>
@@ -647,6 +756,8 @@ export function SourceStatus() {
   const { t, call, navigate } = usePanel()
   const { state, setup } = usePanelData()
   const { data, error } = usePoll(() => call('GET sources'), [])
+  const isFeishu = (id: string) => id === 'feishu' || id.startsWith('feishu-')
+  const distinguishBots = (data?.filter(item => isFeishu(item.id)).length ?? 0) > 1
   const projects = state?.project_orchestrators ?? []
   const repoOf = (id: string) => {
     const label = sourceLabel(t, id, projects)
@@ -661,7 +772,8 @@ export function SourceStatus() {
         onClick={() => navigate(setupPage(elsewhere.place))}>{t('setupFixLink')}</button>
     </p>}
     <LoadState error={error} loading={!data} />
-    {data && <ul className="dt-list">{data.map(source => <SourceRow key={source.id} source={source} repo={repoOf(source.id)} />)}</ul>}
+    {data && <ul className="dt-list">{data.map(source => <SourceRow key={source.id} source={source} repo={repoOf(source.id)}
+      distinguishBots={distinguishBots && isFeishu(source.id)} />)}</ul>}
     <ProjectOrchestrators items={projects} />
   </div>
 }

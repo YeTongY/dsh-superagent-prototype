@@ -357,7 +357,7 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-scope-divider { width: 1px; height: 20px; margin: 0 2px; background: var(--dsw-alias-border-l3); }
 .dt-scope-banner { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; border-radius: 10px; background: var(--dsw-alias-bg-module-platform); font-size: 13px; line-height: 20px; }
 .dt-repo-bind-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 4px; }
-.dt-repo-bind-row > .dt-select:first-child, .dt-repo-bind-row > .dt-input { flex: 1 1 180px; min-width: 0; }
+.dt-repo-bind-row > .dt-select:not(.dt-inline-select), .dt-repo-bind-row > .dt-input { flex: 1 1 180px; min-width: 0; }
 .dt-settings-body { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .dt-settings-title { margin: 0; font-size: 15px; line-height: 22px; font-weight: 600; }
 .dt-subtabs { display: flex; gap: 16px; border-bottom: 0.5px solid var(--dsw-alias-border-l3); }

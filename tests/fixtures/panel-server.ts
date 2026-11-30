@@ -12,10 +12,10 @@ import type { DecisionRow, DroppedReply, HistoryView, Problem, ProjectOrchestrat
   ThreadRow, TicketPageView,
   TicketRow, TicketStage,
   TriggerRow, UpdateCheckResult, UpdateStatusView } from '../../src/client/api.ts'
-import { SETUP_FIELDS } from '../../src/deployment.ts'
+import { SETUP_FIELDS, type Deployment } from '../../src/deployment.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, RoleModelsSchema, SettingsSchema, roleModels } from '../../src/policy.ts'
 import { SetupError, type SetupCode } from '../../src/setup.ts'
-import { feishuChannel } from '../../src/sources/feishu-trigger.ts'
+import { feishuChannel, feishuSourceId } from '../../src/sources/feishu-trigger.ts'
 import { githubChannel } from '../../src/sources/github-trigger.ts'
 import { feishuKind } from '../../src/sources/feishu.ts'
 import { githubKind } from '../../src/sources/github.ts'
@@ -92,7 +92,9 @@ export const MACHINE = { stateDir: '/srv/dsh-superagent', promptMaxChars: 100000
 type Settings = ReturnType<typeof SettingsSchema.parse>
 export interface PanelServer {
   joined?: Record<string, string>; joining?: Record<string, string>
+  joinedByBot?: Record<string, Record<string, string>>; joiningByBot?: Record<string, Record<string, string>>
   joinError?: string
+  feishuBotError?: string
   settings: Settings; revisions: Record<string, number>
   prompts: PromptsView
   reporter: ApiResponse<'GET reporter'>
@@ -107,6 +109,7 @@ export interface PanelServer {
   queued: Set<string>
   searching?: (query: string) => Promise<void>
   setup: SetupView
+  projects?: Deployment['projects']
   projectOrchestrators: ProjectOrchestratorView[]
   health: Record<string, Health>
   /** When true, all API requests return an empty 404 to simulate the host plugin being stopped. */
@@ -125,6 +128,7 @@ export let server: PanelServer
 function resolved() {
   const accounts = server.setup.accounts
   return accounts ? testDeployment({ repository: accounts.repository, github: { cli: '/bin/false', login: accounts.agent, noreply: '' },
+    ...(server.projects ? { projects: server.projects } : {}),
     ...accounts.feishu ? { feishu: { cli: '/bin/false', ...accounts.feishu } } : { feishu: undefined } }) : undefined
 }
 /** Default source health: paused during setup; Feishu defaults to `socket closed` unless overridden or paused by setup. */
@@ -135,7 +139,8 @@ function healthOf(name: string): Health {
   return server.setup.feishuProblem ? { state: 'paused', detail: server.setup.feishuProblem.detail } : { state: 'error',
     detail: 'socket closed' }
 }
-const problemOf_ = (id: string) => [server.setup.problem, server.setup.feishuProblem].find(item => item?.place === id) ?? undefined
+const problemOf_ = (id: string) => server.setup.feishuProblems?.[id]
+  ?? [server.setup.problem, id === 'feishu' ? server.setup.feishuProblem : undefined].find(item => item?.place === id) ?? undefined
 function sourceSettings(): SourceView[] {
   return Object.entries(server.settings.sources).map(([id, entry]) => {
     const kind = KINDS.find(item => item.kind === (entry.kind ?? id))!
@@ -147,8 +152,8 @@ function sourceSettings(): SourceView[] {
     const policy = kind.policy && { fields: kind.policy.fields, explicit: kind.policy.explicit, ...kind.policy.rows
       ? { rows: kind.policy.rows(config) } : {}, ...sync ? { sync } : {} }
     const projectOrchestrators = server.projectOrchestrators
-    const chatLabels = { oc_team: '团队群', oc_other: '另一个群', ...server.joined }
-    const projectBindings = kind.kind === 'feishu' && Array.isArray(config.chats)
+    const chatLabels = { oc_team: '团队群', oc_other: '另一个群', ...server.joined, ...server.joinedByBot?.[id] }
+    const projectBindings: SourceView['projectBindings'] = kind.kind === 'feishu' && Array.isArray(config.chats)
       ? config.chats.map(value => {
         const chat = value as { chatId: string; name?: string; projectSourceId?: string }
         const session = chat.projectSourceId && projectOrchestrators.find(item => item.project_source_id === chat.projectSourceId)
@@ -158,11 +163,19 @@ function sourceSettings(): SourceView[] {
           ...(chat.projectSourceId ? { project_source_id: chat.projectSourceId, project_label: chat.projectSourceId } : {}),
           ...(problem ? { problem } : {}), ...(session ? { session } : {}) }
       }) : undefined
+    if (projectBindings && typeof config.directProjectSourceId === 'string') {
+      const id = config.directProjectSourceId
+      const session = projectOrchestrators.find(item => item.project_source_id === id)
+      const problem = !session || !session.ready ? 'project_not_ready' : !session.enabled ? 'session_disabled' : undefined
+      projectBindings.push({ chat_id: 'direct', direct: true, project_source_id: id, project_label: id,
+        ...(problem ? { problem } : {}), ...(session ? { session } : {}) })
+    }
     return { id, kind: kind.kind, title: kind.title, description: kind.description, installed: true,
       value: { enabled: entry.enabled ?? true, config },
         revision: server.revisions[`source:${id}`] ?? 0,
-      restarts: SETUP_FIELDS[kind.kind] ?? [], fields: kind.fields, facts: kind.facts?.(resolved()) ?? {},
+      restarts: SETUP_FIELDS[kind.kind] ?? [], fields: kind.fieldsFor?.(resolved(), config) ?? kind.fields, facts: kind.facts?.(resolved()) ?? {},
       labels: kind.kind === 'feishu' ? chatLabels : {},
+      ...(kind.kind === 'feishu' ? { bot: server.setup.accounts?.feishuBots?.[id] ?? (id === 'feishu' ? server.setup.accounts?.feishu : undefined) } : {}),
       ...(projectBindings ? { projectBindings } : {}), ...problem ? { problem } : {},
       ...policy ? { policy } : {} } as SourceView
   })
@@ -176,7 +189,10 @@ function sourceStatuses(): SourceStatusRow[] {
     const state = !enabled ? 'off' : problem || health.some(item => item.state === 'error') ? 'error' : server.setup.problem ? 'setup'
       : health.some(item => item.state === 'starting') ? 'starting' : health.some(item => item.state === 'paused') ? 'paused' : 'ready'
     const feishu = kind.kind === 'feishu'
-    return { id, title: kind.title, installed: true, enabled, state, health, ...problem ? { problem } : {},
+    const bot = kind.kind === 'feishu' ? server.setup.accounts?.feishuBots?.[id] ?? (id === 'feishu' ? server.setup.accounts?.feishu : undefined) : undefined
+    const configName = typeof entry.config?.name === 'string' ? entry.config.name : ''
+    return { id, title: kind.title, ...(kind.kind === 'feishu' ? { subtitle: configName || bot?.name || bot?.botId || '',
+      ...(bot ? { bot } : {}) } : {}), installed: true, enabled, state, health, ...problem ? { problem } : {},
       stats: { received: feishu ? 12 : 0, filtered: feishu ? 2 : 0, lastAt: '2026-09-23T00:00:00Z' },
       filtered: feishu ? [] : [{ id: 'e9', at: '2026-09-23T00:02:00Z', actor: actor('github', 'someone'), preview: 'looks wrong',
         reason: { code: 'source_disabled' } }],
@@ -209,7 +225,8 @@ const overviewView = (): ApiResponse<'GET overview'> => {
   const { problem, feishuProblem } = server.setup
   const setup = problem ?? feishuProblem
   return {
-    problems: [...setup ? [{ kind: 'setup' as const, ...setup }] : [],
+    problems: [...setup ? [{ kind: 'setup' as const, ...setup, sourceId: undefined as string | undefined }] : [],
+      ...Object.entries(server.setup.feishuProblems ?? {}).map(([sourceId, issue]) => ({ kind: 'setup' as const, ...issue, sourceId })),
       ...Object.values(server.settings.sources).some(entry => entry.enabled !== false) ? [] : [{ kind: 'no-source' as const }],
       ...feishuProblem || server.settings.sources.feishu?.enabled === false ? [] : [{ kind: 'source-error' as const, source: { id: 'feishu',
         title: { zh: '飞书', en: 'Feishu' },
@@ -284,8 +301,8 @@ function initial(): PanelServer {
     },
     reporter: { enabled: false, runs: [] },
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
-      accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
-        name: 'Widgets Bot' } } },
+      feishuProblems: {}, accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
+        name: 'Widgets Bot' }, feishuBots: { feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot', name: 'Widgets Bot' } } } },
     settings, revisions: { policy: 3, eval: 1, executor: 0, models: 0 },
     prompts: { masterId: 'master', sections: TEAM_SECTIONS, skillName: SKILL_NAME.source, builtin: ['feishu', 'github'],
       skillPrefix: SKILL_PREFIX, revision: 0, current: { ...defaults, config: defaultPrompts() },
@@ -354,11 +371,29 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.revisions[`source:${id}`] = 1
     return { id, revision: 1, restarting: true }
   } },
+  'POST feishu-bots': { body: true, answer: ({ body }) => {
+    if (server.feishuBotError) return refuse(400, server.feishuBotError)
+    const config = feishuKind.schema.parse(body.config)
+    if (!config.cli) return refuse(400, '机器人 lark-cli 路径不能为空')
+    const id = feishuSourceId('cli_panel')
+    if (server.settings.sources[id]) return refuse(409, '该飞书机器人已存在')
+    server.settings = { ...server.settings, sources: { ...server.settings.sources,
+      [id]: { kind: 'feishu', enabled: body.enabled ?? true, config } } }
+    server.revisions[`source:${id}`] = 1
+    const bot = { appId: 'cli_panel', brand: 'feishu' as const, botId: 'ou_panel', name: config.name ?? 'Panel Bot' }
+    server.setup = { ...server.setup, accounts: { ...server.setup.accounts!, feishuBots: { ...server.setup.accounts?.feishuBots, [id]: bot } } }
+    return { id, revision: 1, restarting: true, bot }
+  } },
   'GET settings': { answer: settingsView },
-  'POST sources/:id/labels': { answer: () => {
+  'POST sources/:id/labels': { answer: ({ params }) => {
     // Label refresh failures come from the bot CLI and are returned verbatim.
     if (server.joinError) return refuse(500, server.joinError)
-    const added = Object.values(server.joining ?? {}); server.joined = { ...server.joined, ...server.joining }; server.joining = undefined
+    const joining = server.joiningByBot?.[params.id] ?? server.joining ?? {}
+    const added = Object.values(joining)
+    if (server.joiningByBot?.[params.id]) {
+      server.joinedByBot = { ...server.joinedByBot, [params.id]: { ...server.joinedByBot?.[params.id], ...joining } }
+      const joiningByBot = { ...server.joiningByBot }; delete joiningByBot[params.id]; server.joiningByBot = joiningByBot
+    } else { server.joined = { ...server.joined, ...joining }; server.joining = undefined }
     return { added }
   } },
   'GET threads': { query: ['filter', 'offset', 'limit'], answer: ({ query }) => page(server.threads, query, 20, 1000) },

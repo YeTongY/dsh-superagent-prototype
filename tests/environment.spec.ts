@@ -46,6 +46,26 @@ describe('worker shims', () => {
     expect([(await exec(join(bin, 'gh'), ['api', 'user'])).stdout, (await exec(join(bin, 'lark-cli'), ['im'])).stdout]).toEqual(['gh api user\n', 'lark im\n'])
     expect(readdirSync(bin)).not.toContain('git')
   })
+  it('dispatches lark-cli to the selected bot and isolates its config and data directories', async () => {
+    const first = program(join(dir, 'lark-first'), 'printf "%s|%s|%s\\n" "$LARKSUITE_CLI_CONFIG_DIR" "$LARKSUITE_CLI_DATA_DIR" "$*"')
+    const second = program(join(dir, 'lark-second'), 'printf "%s|%s|%s\\n" "$LARKSUITE_CLI_CONFIG_DIR" "$LARKSUITE_CLI_DATA_DIR" "$*"')
+    const deployment = testDeployment({ stateDir: dir, feishuBots: {
+      'feishu-aaaaaaaaaaaaaaaaaaaaaaaa': { id: 'feishu-aaaaaaaaaaaaaaaaaaaaaaaa', cli: first, appId: 'cli_a', botId: 'ou_a', brand: 'feishu', name: 'First', configDir: '/config/a bot', dataDir: '/data/a' },
+      'feishu-bbbbbbbbbbbbbbbbbbbbbbbb': { id: 'feishu-bbbbbbbbbbbbbbbbbbbbbbbb', cli: second, appId: 'cli_b', botId: 'ou_b', brand: 'lark', name: 'Second', configDir: '/config/bot-b', dataDir: '/data/bot-b' },
+    } })
+    await writeEnvironment(deployment, [])
+    const bin = workerBin(dir)
+    const run = (source?: string) => exec(join(bin, 'lark-cli'), ['im', '+chat-list'], { env: {
+      PATH: '/usr/bin:/bin', ...(source ? { DSH_SUPERAGENT_FEISHU_SOURCE: source } : {}),
+    } })
+    await expect(run('feishu-aaaaaaaaaaaaaaaaaaaaaaaa')).resolves.toMatchObject({
+      stdout: '/config/a bot|/data/a|im +chat-list\n',
+    })
+    await expect(run('feishu-bbbbbbbbbbbbbbbbbbbbbbbb')).resolves.toMatchObject({
+      stdout: '/config/bot-b|/data/bot-b|im +chat-list\n',
+    })
+    await expect(run()).rejects.toMatchObject({ stderr: expect.stringContaining('DSH_SUPERAGENT_FEISHU_SOURCE must name a configured Feishu bot.') })
+  })
   it('replace only what dsh-superagent wrote and refuse anything else in its places', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'])
     await writeEnvironment(testDeployment({ stateDir: dir }), [])

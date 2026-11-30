@@ -44,9 +44,13 @@ export interface Trigger {
   meta: Record<string, unknown>
 }
 
+/** Whether an ID names the compatibility Feishu source or a deterministic multi-bot instance. */
+export function isFeishuSourceId(source: string | undefined): boolean {
+  return source === 'feishu' || /^feishu-[a-f0-9]{24}$/.test(source ?? '')
+}
 /** Feishu human messages are Orchestrator-first, including stored triggers predating `humanWorkflow`. */
 export function isFeishuOrchestratorMessage(trigger: Pick<Trigger, 'source' | 'human'>): boolean {
-  return trigger.source === 'feishu' && trigger.human
+  return isFeishuSourceId(trigger.source) && trigger.human
 }
 
 /** Where a trigger went after intake; it grants nothing, but decides who decides a person's follow-up (see `followupOwners`). */

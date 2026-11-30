@@ -53,8 +53,14 @@ export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup:
     <Input type="number" min={LIMITS[key].min} max={LIMITS[key].max} step={1} value={draft.value[key]} disabled={!editable}
       onChange={event => draft.edit({ ...draft.value, [key]: event.target.value })} />
   </Field>
-  const feishu = accounts?.feishu ? accounts.feishu.name || accounts.feishu.botId
-    : setup.feishuProblem ? setupText(t, setup.feishuProblem) : t('deploymentFeishuNone')
+  const feishuBots = Object.values(accounts?.feishuBots ?? {}).map(bot => ({ label: bot.name || bot.botId, appId: bot.appId }))
+  const feishuProblems = Object.entries(setup.feishuProblems ?? {})
+  const feishu = feishuBots.length
+    ? feishuBots.map(({ label, appId }) => feishuBots.some(other => other.label === label && other.appId !== appId)
+      ? t('withParentheses', { text: label, detail: appId }) : label).join(' · ')
+    : feishuProblems.length ? t('deploymentFeishuNone')
+      : accounts?.feishu ? accounts.feishu.name || accounts.feishu.botId
+        : setup.feishuProblem ? setupText(t, setup.feishuProblem) : t('deploymentFeishuNone')
   return <div className="dt-form">
     <form className="dt-form" onSubmit={event => { void draft.submit(event) }}>
       <Fields disabled={draft.busy}>
@@ -64,7 +70,9 @@ export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup:
         </div>}
         {showAccounts && <Section title={t('deploymentDerived')} hint={t('deploymentDerivedHint')}>
           <KeyValues rows={[[t('deploymentRepository'), accounts?.repository ?? '—'],
-            [t('deploymentAgent'), accounts ? `@${accounts.agent}` : '—'], [t('deploymentFeishu'), feishu]]} />
+            [t('deploymentAgent'), accounts ? `@${accounts.agent}` : '—'], [t('deploymentFeishu'), feishu],
+            ...feishuProblems.map(([id, problem]) => [t('deploymentFeishuProblemLabel'),
+              t('deploymentFeishuProblem', { id, problem: setupText(t, problem) })] as [string, string])]} />
           <Hint>{t('deploymentAccountsWhere')}</Hint>
         </Section>}
         <Section title={t('deploymentMachine')}>

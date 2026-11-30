@@ -43,7 +43,15 @@ export function projectForTrigger(deployment: Deployment, trigger?: Trigger): Re
 }
 /** 旧配置无 projects 字段时保持原有行为；显式项目必须精确匹配。 */
 export function deploymentForSource(deployment: Deployment, source?: string): Deployment {
-  if (!source || source === 'feishu') return deployment
+  if (source && /^feishu(?:-|$)/.test(source)) {
+    if (source === 'feishu' && !deployment.feishuBots) return deployment
+    const bot = deployment.feishuBots?.[source] ?? (!deployment.feishuBots && source === 'feishu' ? deployment.feishu : undefined)
+    if (bot) return { ...deployment, feishu: bot }
+    if (deployment.feishuBots) throw new Error(`飞书机器人尚未完成部署检查：${source}`)
+    if (source !== 'feishu' && /^feishu-/.test(source)) throw new Error(`未知飞书机器人来源：${source}`)
+    return deployment
+  }
+  if (!source) return deployment
   const project = deployment.projects?.[source]
   if (!project) {
     if (deployment.projects) throw new Error(`项目尚未完成部署检查：${source}`)

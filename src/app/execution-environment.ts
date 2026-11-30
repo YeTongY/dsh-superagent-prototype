@@ -7,6 +7,7 @@ import type { Localized, VariableSpec } from '../sources/kind.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { deploymentForSource, projectForTrigger } from '../project-source.ts'
 import { workerGitConfig } from '../infra/environment.ts'
+import { isFeishuSourceId } from '../core/index.ts'
 
 /** Variables registered by the Executor; `ticket` entries are populated only when a ticket is present. */
 export const EXECUTOR_VARIABLES: readonly (VariableSpec & { ticket?: true })[] = [
@@ -32,15 +33,39 @@ export function environmentOf(input: { deployment: Deployment; sources: SourceRe
   const { deployment, sources, settings, ticket, trigger } = input
   const projectIds = Object.keys(deployment.projects ?? {})
   const selected = (ticket || trigger || projectIds.length === 1 ? projectForTrigger(deployment, trigger) : undefined)?.id
+  const environments = sources.environments(settings)
+  const botFor = (id: string) => deployment.feishuBots?.[id] ?? (!deployment.feishuBots && id === 'feishu' ? deployment.feishu : undefined)
+  const feishuSources = environments.filter(item => item.kind.kind === 'feishu' && !!botFor(item.id))
+  const selectedFeishu = trigger && isFeishuSourceId(trigger.source) ? trigger.source
+    : selected ? (() => {
+      const bound = feishuSources.filter(item => item.config.directProjectSourceId === selected
+        || (Array.isArray(item.config.chats) && item.config.chats.some(chat => chat && typeof chat === 'object'
+          && 'projectSourceId' in chat && chat.projectSourceId === selected))
+        || (projectIds.length === 1 && projectIds[0] === selected && Array.isArray(item.config.chats)
+          && item.config.chats.length === 1 && (item.config.directMessages === true || item.config.chats[0]?.projectSourceId === undefined)))
+      return bound.length === 1 ? bound[0]!.id : undefined
+    })()
+      : !ticket && feishuSources.length === 1 ? feishuSources[0]!.id : undefined
   const executor: Record<string, string> = { DSH_SUPERAGENT_BLOCKED_COMMANDS: settings.executor.blockedCommands.join(' '), ...ticket ? { DSH_SUPERAGENT_DIR: ticket.directory, DSH_SUPERAGENT_NAME: ticket.name, DSH_SUPERAGENT_TICKET: ticket.id,
     ...(selected ? { DSH_SUPERAGENT_SOURCE: selected, GIT_CONFIG_GLOBAL: workerGitConfig(deployment.stateDir, selected) } : {}) } : {} }
   const result: Variable[] = EXECUTOR_VARIABLES.filter(spec => (!spec.ticket || ticket) && (!['DSH_SUPERAGENT_SOURCE', 'GIT_CONFIG_GLOBAL'].includes(spec.key) || selected)).map(spec => ({ key: spec.key, value: executor[spec.key] ?? '', description: spec.description, owner: 'executor' }))
-  for (const { id, kind, environment, config } of sources.environments(settings)) {
+  for (const { id, kind, environment, config } of environments) {
+    if (kind.kind === 'feishu') continue
     if (deployment.projects && (kind.kind === 'github' || kind.kind === 'gitlab') && (!deployment.projects[id] || (selected ? id !== selected : ticket !== undefined || projectIds.length > 1))) continue
     const bound = kind.kind === 'github' || kind.kind === 'gitlab' ? deploymentForSource(deployment, id) : deployment
     const localTrigger = trigger && id !== kind.kind ? { ...trigger, source: kind.kind, threads: trigger.threads.map(ref => ({ ...ref, source: ref.source === id ? kind.kind : ref.source })) } : trigger
     const values = environment.values({ deployment: bound, config, ...localTrigger ? { trigger: localTrigger } : {} })
     for (const spec of environment.variables) result.push({ key: spec.key, value: values[spec.key] ?? '', description: spec.description, owner: id })
+  }
+  if (selectedFeishu) {
+    const kind = sources.kind(selectedFeishu)
+    const environment = kind?.environment
+    const config = sources.instance(selectedFeishu, settings)?.config
+    if (environment && config) {
+      const values = environment.values({ deployment: deploymentForSource(deployment, selectedFeishu), config,
+        ...trigger ? { trigger } : {}, source: selectedFeishu })
+      for (const spec of environment.variables) result.push({ key: spec.key, value: values[spec.key] ?? '', description: spec.description, owner: selectedFeishu })
+    }
   }
   const project = selected && deployment.projects?.[selected]
   if (ticket && project) {

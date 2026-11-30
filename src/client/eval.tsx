@@ -166,6 +166,11 @@ function PolicyBlock({ focus }: { focus?: string }) {
   const add = () => insert({ id: crypto.randomUUID(), name: '', enabled: true, instruction: '' }, policy.rules.length)
   const tabLabel = (source: SourceView) => {
     const base = localized(t, source.title)
+    if (source.kind === 'feishu') {
+      const name = typeof source.value.config.name === 'string' && source.value.config.name.trim()
+        || (parts.filter(item => item.kind === 'feishu').length > 1 ? source.bot?.name : undefined)
+      if (name) return `${base} · ${name}`
+    }
     const repo = typeof source.value.config.repository === 'string' ? source.value.config.repository.trim() : ''
     return repo ? `${base} · ${repo}` : base
   }

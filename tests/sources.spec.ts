@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Engine, MemoryRepositories, key, type Assessor, type Executor, type Thread, type Ticket, type Trigger } from '../src/core/index.ts'
+import { isFeishuOrchestratorMessage, isFeishuSourceId } from '../src/core/model.ts'
 import { backfillChat, bindFeishuProject, consumerRetry, feishuKind, feishuProjectForChat, feishuProjectForTrigger,
-  feishuTriggerId, feishuRef, feishuTime, feishuTrigger, historyEvent }
+  feishuSourceId, feishuTriggerId, feishuRef, feishuTime, feishuTrigger, historyEvent }
   from '../src/sources/feishu.ts'
 import { KV } from '../src/kv.ts'
 import { apply as applyFeishu, pollThreads as pollFeishuThreads } from '../src/sources/feishu.ts'
@@ -33,7 +34,7 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
   store.saveSettings(settings)
   const board = new HealthBoard()
   const sources = new SourceRegistry(() => store.settings(), board)
-  const deployment = testDeployment()
+  const deployment = overrides.deployment ?? testDeployment()
   sources.register(feishuKind); sources.register(githubKind)
   const assessor: Assessor = { request: vi.fn(async () => {}) }
   const executor: Executor = { start: vi.fn(async () => {}), deliver: vi.fn(async () => {}), stop: vi.fn(async () => {}) }
@@ -45,7 +46,7 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
   const parts: SourceContextDeps = { store, engine, outbox: { send: message => { store.receipts.add(message) } }, commands, sources, deployment,
     ready: Promise.resolve(), configured: () => true, receive, ...overrides }
   // The Sources' functions take the context; plugin entries and kind callbacks take the host, which builds each kind's context.
-  const value = { ...parts, context: (kind: { kind: string; health: readonly string[] }) => sourceContextOf(parts, kind) }
+  const value = { ...parts, context: (kind: { kind: string; health: readonly string[]; id?: string }) => sourceContextOf(parts, kind) }
   const context = sourceContextOf(parts, { kind: 'feishu', health: ['github', 'feishu', 'history'] })
   const health = overrides.sources ? healthOf.get(overrides.sources)!.all : board.all
   return { ...value, ...context, health, store, engine, commands: parts.commands, receive, executor }
@@ -105,6 +106,9 @@ describe('feishu source', () => {
     expect(feishuProjectForChat(deployment, config.chats, 'oc_missing')).toEqual({ error: 'project_not_bound' })
     expect(feishuKind.schema.safeParse({ chats: [
       { chatId: 'oc_one', projectSourceId: 'github', listen: 'all' }, { chatId: 'oc_two', projectSourceId: 'github', listen: 'all' },
+    ] }).success).toBe(true)
+    expect(feishuKind.schema.safeParse({ chats: [
+      { chatId: 'oc_one', projectSourceId: 'github', listen: 'all' }, { chatId: 'oc_one', projectSourceId: 'gitlab', listen: 'all' },
     ] }).success).toBe(false)
     expect(feishuProjectForChat(testDeployment(), [{ chatId: 'oc_legacy', listen: 'all' }], 'oc_legacy'))
       .toMatchObject({ projectSourceId: 'github', legacy: true })
@@ -113,6 +117,62 @@ describe('feishu source', () => {
     expect(feishuProjectForChat(deployment, config.chats, 'oc_dm', true)).toEqual({ error: 'project_not_bound' })
     expect(feishuProjectForChat(testDeployment({ projects: { github: first } }), config.chats, 'oc_dm', true))
       .toMatchObject({ projectSourceId: 'github', legacy: true })
+  })
+  it('routes the same physical chat independently per bot and honors each bot’s direct repository binding', () => {
+    const first = { id: 'github', provider: 'github' as const, host: 'github.com', project: 'acme/one', cli: 'gh', login: 'agent', noreply: 'agent@example.test' }
+    const second = { id: 'gitlab', provider: 'gitlab' as const, host: 'git.internal', project: 'acme/two', cli: 'glab', login: 'agent', noreply: 'agent@example.test' }
+    const deployment = testDeployment({ projects: { github: first, gitlab: second } })
+    const sourceA = feishuSourceId('cli_a'), sourceB = feishuSourceId('cli_b')
+    const configA = feishuKind.schema.parse({ chats: [{ chatId: 'oc_shared', projectSourceId: 'github', listen: 'all' }], directProjectSourceId: 'gitlab' })
+    const configB = feishuKind.schema.parse({ chats: [{ chatId: 'oc_shared', projectSourceId: 'gitlab', listen: 'all' }], directProjectSourceId: 'github' })
+    expect(feishuProjectForChat(deployment, configA, 'oc_shared')).toEqual({ projectSourceId: 'github' })
+    expect(feishuProjectForChat(deployment, configB, 'oc_shared')).toEqual({ projectSourceId: 'gitlab' })
+    expect(feishuProjectForChat(deployment, configA, '', true)).toEqual({ projectSourceId: 'gitlab' })
+    expect(feishuProjectForChat(deployment, configB, '', true)).toEqual({ projectSourceId: 'github' })
+    const trigger = feishuTrigger({ message_id: 'om_private', chat_id: 'oc_dm', chat_type: 'p2p', sender_id: MEMBER,
+      sender_type: 'user', content: 'help', create_time: '1' }, 'ou_a', 'cli_a', sourceA)!
+    const h = host({ deployment })
+    expect(bindFeishuProject(trigger, deployment, configA, h).meta).toMatchObject({ projectSourceId: 'gitlab', direct: true })
+    expect(feishuTrigger({ message_id: 'om_shared', chat_id: 'oc_shared', chat_type: 'group', sender_id: MEMBER,
+      sender_type: 'user', content: 'help', create_time: '1' }, 'ou_b', 'cli_b', sourceB)?.source).toBe(sourceB)
+    h.store.close()
+  })
+  it('backfills one bot into its own trigger namespace and history KV family', async () => {
+    const source = feishuSourceId('cli_second')
+    const bot = { id: source, cli: '/bin/false', appId: 'cli_second', botId: 'ou_second', brand: 'lark' as const, name: 'Second Bot' }
+    const deployment = testDeployment({ feishuBots: { [source]: bot } })
+    const h = host({ deployment })
+    const current = h.store.settings()
+    h.store.saveSettings(SettingsSchema.parse({ ...current, sources: { ...current.sources,
+      [source]: { kind: 'feishu', enabled: true, config: { cli: '/bin/false', chats: [{ chatId: 'oc_team', projectSourceId: 'github', listen: 'all' }] } },
+    } }))
+    const context = h.context({ kind: 'feishu', id: source, health: ['feishu', 'history'] })
+    const lark = vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ items: [{ message_id: 'om_second_history', chat_id: 'oc_team',
+      create_time: '1757376000000', sender: { id: MEMBER, sender_type: 'user' }, body: { content: '{"text":"history"}' } }], has_more: false } as never)
+    try {
+      await backfillChat(context, 'oc_team', false, '2025-01-01T00:00:00.000Z', '2025-09-09T00:00:00.000Z', new AbortController().signal)
+      const trigger = h.store.triggers.get(feishuTriggerId('om_second_history', source))
+      expect(trigger).toMatchObject({ source, channel: { source }, threads: [{ source }] })
+      expect(h.store.get(`feishu:${source}:${KV.feishu.topics('oc_team')}`)).toEqual({})
+      expect(h.store.get(KV.feishu.topics('oc_team'))).toBeUndefined()
+    } finally { lark.mockRestore(); h.store.close() }
+  })
+  it('names every bot, trigger, actor, thread and channel by its stable Feishu Source ID', () => {
+    const sourceA = feishuSourceId(' cli_AppA '), sourceB = feishuSourceId('cli_appb')
+    expect(sourceA).toMatch(/^feishu-[a-f0-9]{24}$/)
+    expect(feishuSourceId('CLI_APPA')).toBe(sourceA)
+    expect(isFeishuSourceId(sourceA)).toBe(true)
+    expect(isFeishuSourceId('feishu-abcdef')).toBe(false)
+    const event = { message_id: 'om_shared', chat_id: 'oc_shared', chat_type: 'group' as const, sender_id: MEMBER,
+      sender_type: 'user' as const, content: 'hello', create_time: '1', parent_id: 'om_root' }
+    const first = feishuTrigger(event, 'ou_bot_a', 'cli_appa', sourceA)!
+    const second = feishuTrigger(event, 'ou_bot_b', 'cli_appb', sourceB)!
+    expect(first.id).not.toBe(second.id)
+    expect(first).toMatchObject({ source: sourceA, actor: { source: sourceA }, threads: [{ source: sourceA }], channel: { source: sourceA } })
+    expect(first.channel?.thread).toBe(`${sourceA}:oc_shared`)
+    expect(feishuTriggerId('om_shared', sourceA)).toBe(first.id)
+    expect(feishuRef(first)?.triggerId).toBe(first.id)
+    expect(isFeishuOrchestratorMessage(first)).toBe(true)
   })
   it('binds old single-project direct messages even when no group is configured', () => {
     const h = host()

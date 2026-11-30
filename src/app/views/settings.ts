@@ -22,7 +22,8 @@ export interface ProjectOrchestratorView {
 
 interface FeishuProjectBindingView {
   chat_id: string
-  chat_name: string
+  chat_name?: string
+  direct?: true
   project_source_id?: string
   project_label?: string
   problem?: FeishuBindingError | 'session_not_ready' | 'session_disabled'
@@ -32,15 +33,15 @@ interface FeishuProjectBindingView {
 function feishuBindings(config: FeishuConfig, deployment: SetupState['deployment'], sessions: ProjectOrchestratorView[],
   settings: ReturnType<Store['settings']>): FeishuProjectBindingView[] {
   const sessionByProject = new Map(sessions.map(session => [session.project_source_id, session]))
-  return config.chats.map(chat => {
-    const binding = deployment ? feishuProjectForChat(deployment, config.chats, chat.chatId)
+  return config.chats.map<FeishuProjectBindingView>(chat => {
+    const binding = deployment ? feishuProjectForChat(deployment, config, chat.chatId)
       : { projectSourceId: chat.projectSourceId, error: 'project_not_ready' as const }
     const id = binding.projectSourceId ?? chat.projectSourceId
     const project = id ? deployment?.projects?.[id] : undefined
     const legacy = id === 'github' && !!deployment && deployment.projects === undefined && !!deployment.repository
     const source = id ? settings.sources[id] : undefined
     const session = id ? sessionByProject.get(id) : undefined
-    const problem = binding.error ?? (!id ? 'project_not_bound' : !project && !legacy ? 'project_not_ready'
+    const problem: FeishuProjectBindingView['problem'] = binding.error ?? (!id ? 'project_not_bound' : !project && !legacy ? 'project_not_ready'
       : session?.enabled === false ? 'session_disabled' : session && !session.ready ? 'session_not_ready' : undefined)
     const projectLabel = id ? project ? `${project.provider}:${project.host}/${project.project} (${id})`
       : legacy ? `github:github.com/${deployment.repository} (${id})`
@@ -48,7 +49,16 @@ function feishuBindings(config: FeishuConfig, deployment: SetupState['deployment
     return { chat_id: chat.chatId, chat_name: chat.name || chat.chatId,
       ...(id ? { project_source_id: id, project_label: projectLabel } : {}), ...(problem ? { problem } : {}),
       ...(session ? { session } : {}) }
-  })
+  }).concat(config.directProjectSourceId ? (() => {
+    const id = config.directProjectSourceId
+    const binding = deployment ? feishuProjectForChat(deployment, config, '', true) : { projectSourceId: id, error: 'project_not_ready' as const }
+    const session = sessionByProject.get(id)
+    const problem: FeishuProjectBindingView['problem'] = binding.error
+      ?? (session?.enabled === false ? 'session_disabled' : session && !session.ready ? 'session_not_ready' : undefined)
+    return [{ chat_id: 'direct', direct: true as const, project_source_id: id,
+      project_label: deployment?.projects?.[id] ? `${deployment.projects[id]!.provider}:${deployment.projects[id]!.host}/${deployment.projects[id]!.project} (${id})` : id,
+      ...(problem ? { problem } : {}), ...(session ? { session } : {}) }]
+  })() : [])
 }
 
 function policyOf(sources: SourceRegistry, id: string, health: HealthMap) {
@@ -82,15 +92,21 @@ export function settingsView(store: Store, sources: SourceRegistry, health: Heal
         ? (() => {
           const feishu = instance.config as unknown as FeishuConfig
           const binding = setup.deployment && feishu.chats.length === 1
-            ? feishuProjectForChat(setup.deployment, feishu.chats, feishu.chats[0]!.chatId) : undefined
+            ? feishuProjectForChat(setup.deployment, feishu, feishu.chats[0]!.chatId) : undefined
           return binding?.legacy && binding.projectSourceId ? { ...instance.config,
             chats: feishu.chats.map(chat => ({ ...chat, projectSourceId: binding.projectSourceId })) } : instance.config
         })()
         : instance.config
       return { id, kind: instance.kind, title, description: kind?.description ?? { zh: '', en: '' }, installed: instance.installed,
         value: { enabled: instance.enabled, config }, revision: store.blockRevision(`source:${instance.id}`),
-        restarts: SETUP_FIELDS[instance.kind] ?? [], fields, facts: kind?.facts?.(setup.deployment && (!setup.deployment.projects || setup.deployment.projects[instance.id]) ? deploymentForSource(setup.deployment, instance.id) : undefined) ?? {},
+        restarts: SETUP_FIELDS[instance.kind] ?? [], fields, facts: kind?.facts?.(setup.deployment
+          && (instance.kind === 'feishu' ? !!(setup.deployment.feishuBots?.[instance.id]
+            ?? (!setup.deployment.feishuBots && instance.id === 'feishu' ? setup.deployment.feishu : undefined))
+            : !setup.deployment.projects || !!setup.deployment.projects[instance.id]) ? deploymentForSource(setup.deployment, instance.id) : undefined) ?? {},
         labels: store.get(KV.sources.labels(instance.id)) ?? {}, ...instance.kind === 'feishu' ? {
+          ...(setup.deployment?.feishuBots?.[instance.id] ? { bot: setup.deployment.feishuBots[instance.id] }
+            : !setup.deployment?.feishuBots && instance.id === 'feishu' && setup.deployment?.feishu
+              ? { bot: setup.deployment.feishu } : {}),
           projectBindings: feishuBindings(instance.config as unknown as FeishuConfig, setup.deployment, projectOrchestrators, settings),
         } : {}, ...problem ? { problem } : {}, ...policyOf(sources, instance.id, health) }
     }),
