@@ -163,6 +163,48 @@ it.each([
   expect(runtime.reporterRuns!.list()[0]).not.toHaveProperty('ticket_id')
 })
 
+it('starts a Reporter from an explicit Feishu Trigger after its assessment has ended unavailable', async () => {
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_ENABLED', '1')
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_TOKEN', 'a-test-capability-with-more-than-32-characters')
+  host = await startRuntime()
+  const { runtime } = host
+  const trigger = feishu('reporter-expired-eval', '@agent-bot 请检查管理页。')
+  runtime.receive(trigger)
+  await runtime.idle()
+  const candidate = runtime.engine.candidate(trigger.id)!
+  expect(candidate.strength).toBe('explicit')
+
+  runtime.engine.decide(trigger.id, { kind: 'unavailable', reason: 'The assessment expired', evalId: candidate.evalId })
+  expect(runtime.engine.candidate(trigger.id)).toBeUndefined()
+  expect(runtime.store.tickets.list()).toEqual([])
+
+  const started = await host.runTool(githubRouterId, 'orchestrator_reporter_start', { trigger_id: trigger.id,
+    goal: trigger.text, mode: 'real-service', permissions: { read_only_service: true } }) as { run_id: string }
+  expect(runtime.reporterRuns!.get(started.run_id)).toMatchObject({ goal: trigger.text, project_source_id: 'github' })
+  expect(runtime.store.tickets.list()).toEqual([])
+})
+
+it('rejects inferred and machine Triggers when starting a Reporter', async () => {
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_ENABLED', '1')
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_TOKEN', 'a-test-capability-with-more-than-32-characters')
+  host = await startRuntime()
+  const { runtime } = host
+  const inferred = feishu('reporter-inferred', '请看看这个页面。', { mentions: [] })
+  const machine = { ...feishu('reporter-machine', '@agent-bot 检查页面。'), human: false }
+  runtime.receive(inferred)
+  runtime.receive(machine)
+  await runtime.idle()
+  expect(runtime.engine.candidate(inferred.id)?.strength).toBe('inferred')
+
+  const start = (trigger: Trigger) => host!.runTool(githubRouterId, 'orchestrator_reporter_start', { trigger_id: trigger.id,
+    goal: trigger.text, mode: 'real-service', permissions: { read_only_service: true } })
+  await expect(start(inferred)).rejects.toMatchObject({ code: 'notExplicit' })
+  await expect(start(machine)).rejects.toMatchObject({ code: 'notExplicit' })
+  await expect(host.runTool(githubRouterId, 'orchestrator_reporter_start', { trigger_id: 'missing-trigger', goal: '检查页面。',
+    mode: 'real-service', permissions: { read_only_service: true } })).rejects.toMatchObject({ code: 'unknownTrigger' })
+  expect(runtime.reporterRuns!.list()).toEqual([])
+})
+
 it('binds only a same-project ticket with a usable workspace when starting Reporter from Feishu', async () => {
   vi.stubEnv('DSH_SUPERAGENT_REPORTER_ENABLED', '1')
   vi.stubEnv('DSH_SUPERAGENT_REPORTER_TOKEN', 'a-test-capability-with-more-than-32-characters')
@@ -273,6 +315,9 @@ it('answers and closes a completed Feishu review when no Worker task is needed',
   expect(runtime.engine.candidate(trigger.id)).toBeUndefined()
   await expect(host.route({ kind: 'accept', trigger_id: trigger.id, title: '修复问题', worktree_name: 'review-findings', acknowledgement: '收到。' }))
     .rejects.toThrow('answered or clarified')
+  await expect(host.runTool(githubRouterId, 'orchestrator_reporter_start', { trigger_id: trigger.id, goal: trigger.text,
+    mode: 'real-service', permissions: { read_only_service: true } })).rejects.toMatchObject({ code: 'conversationHandled' })
+  expect(runtime.reporterRuns!.list()).toEqual([expect.objectContaining({ id: started.run_id })])
 })
 
 it('ignores the original non-Feishu review candidate after Reporter reports completion without creating a Worker', async () => {
@@ -297,9 +342,12 @@ it('ignores the original non-Feishu review candidate after Reporter reports comp
   expect(runtime.store.tickets.list()).toEqual([])
   expect(runtime.engine.candidate(trigger.id)).toBeUndefined()
   expect(runtime.store.decisions.byThread('github:1')).toContainEqual(expect.objectContaining({ kind: 'ignore' }))
+  await expect(host.runTool(githubRouterId, 'orchestrator_reporter_start', { trigger_id: trigger.id, goal: trigger.text,
+    mode: 'real-service', permissions: { read_only_service: true } })).rejects.toMatchObject({ code: 'triggerDecided' })
+  expect(runtime.reporterRuns!.list()).toEqual([expect.objectContaining({ id: started.run_id })])
 })
 
-it('does not start a Reporter or route an old Feishu Trigger after answer consumed it', async () => {
+it.each(['answer', 'clarify'] as const)('does not start a Reporter or route an old Feishu Trigger after %s consumed it', async purpose => {
   vi.stubEnv('DSH_SUPERAGENT_REPORTER_ENABLED', '1')
   vi.stubEnv('DSH_SUPERAGENT_REPORTER_TOKEN', 'a-test-capability-with-more-than-32-characters')
   host = await startRuntime()
@@ -307,9 +355,9 @@ it('does not start a Reporter or route an old Feishu Trigger after answer consum
   const trigger = feishu('reporter-review-handled', '@agent-bot 审查项目里有没有问题。')
   runtime.receive(trigger)
   await runtime.idle()
-  await host.runTool(githubRouterId, 'orchestrator_reply', { trigger_id: trigger.id, purpose: 'answer', text: '我正在检查。' })
+  await host.runTool(githubRouterId, 'orchestrator_reply', { trigger_id: trigger.id, purpose, text: purpose === 'answer' ? '我正在检查。' : '你希望检查哪个页面？' })
   await expect(host.runTool(githubRouterId, 'orchestrator_reporter_start', { trigger_id: trigger.id, goal: trigger.text,
-    mode: 'real-service', permissions: { read_only_service: true } })).rejects.toMatchObject({ code: 'notExplicit' })
+    mode: 'real-service', permissions: { read_only_service: true } })).rejects.toMatchObject({ code: 'conversationHandled' })
   await expect(host.route({ kind: 'accept', trigger_id: trigger.id, title: '准备代码检查结果', worktree_name: 'review-result',
     acknowledgement: '收到。' })).rejects.toThrow('answered or clarified')
   expect(runtime.reporterRuns!.list()).toEqual([])
