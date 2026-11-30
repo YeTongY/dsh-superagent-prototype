@@ -13,6 +13,7 @@ export const USER_ERRORS = {
   evalFinished: ['refused', 'Eval {eval} has finished or a later eval replaced it; decide the trigger\'s current eval'],
   notAdmissible: ['refused', 'Trigger is not admissible: {reason}'],
   notExplicit: ['refused', 'Only explicit requests from allowed senders qualify; assess proactive candidates with orchestrator_eval and orchestrator_eval_decide'],
+  invalidReporterRetry: ['refused', 'Retrying a failed Reporter review requires a new retry request from the original sender in the same Feishu thread that is still permitted by the current policy.'],
   ticketStopped: ['refused', 'A person stopped this ticket; new work needs an accept through orchestrator_route'],
   mandateRevoked: ['refused', 'The current policy no longer holds this ticket\'s mandate; new work needs an accept through orchestrator_route'],
   notRetryable: ['refused', 'Only an open ticket can be retried, and only when its worker last reported failed or blocked and no person has sent a message since, or when delivering an Input to its worker failed'],
@@ -53,6 +54,13 @@ export const USER_ERRORS = {
 } as const satisfies Record<string, readonly ['missing' | 'refused', string]>
 export type UserErrorCode = keyof typeof USER_ERRORS
 
+export const FEISHU_MENTION_REQUIRED = 'Reporter could not start. The sender is on the allowlist, but this Feishu group message has no recorded @mention of this bot. Pasting the name as plain text does not create a mention. For a new review, ask the sender to type @, select this bot from the suggestions, and send a new message. For an in-thread request to retry a failed review, use orchestrator_reporter_retry.'
+
+/** Both tool errors and panel translations use the recorded reason while keeping the refusal code stable. */
+export function userErrorMessageKey(code: UserErrorCode, values: Record<string, string>) {
+  return code === 'notExplicit' && values.reason === 'feishuMentionRequired' ? 'feishuMentionRequired' : code
+}
+
 /**
  * Structured error thrown by Engine parts and application services when a caller request is invalid or references missing state.
  * Tool handlers and HTTP routes inspect its code and missing flag to return appropriate status responses, while the web panel localizes the code.
@@ -60,7 +68,8 @@ export type UserErrorCode = keyof typeof USER_ERRORS
 export class UserError extends Error {
   readonly missing: boolean
   constructor(readonly code: UserErrorCode, readonly values: Record<string, string> = {}) {
-    const [kind, text] = USER_ERRORS[code]
+    const [kind, template] = USER_ERRORS[code]
+    const text = userErrorMessageKey(code, values) === 'feishuMentionRequired' ? FEISHU_MENTION_REQUIRED : template
     super(text.replace(/\{(\w+)\}/g, (match, name: string) => values[name] ?? match))
     this.missing = kind === 'missing'
   }

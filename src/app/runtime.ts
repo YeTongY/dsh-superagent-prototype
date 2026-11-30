@@ -380,6 +380,13 @@ export class Runtime extends Service implements SourceHost {
           }
           return this.reporterRuns!.start({ ...request, idempotency_key: key('reporter-review', triggerId), project_source_id: projectSource })
         },
+        retryReporter: (originalId, retryId, projectId) => {
+          if (!this.reporterRuns) throw new ReporterAutonomousRunError(404, 'reporter_disabled', '自主 Reporter 未启用')
+          if (!projectId || !projectIds().includes(projectId)
+            || projectForTriggerId(originalId) !== projectId || projectForTriggerId(retryId) !== projectId) throw new UserError('unknownTrigger')
+          const retry = engine.reporterRetryRequest(originalId, retryId)
+          return this.reporterRuns.retryReview(key('reporter-review', originalId), projectId, retry)
+        },
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.ready = this.initialize()
     } catch (error) {

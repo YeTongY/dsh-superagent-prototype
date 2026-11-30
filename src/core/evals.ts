@@ -1,7 +1,7 @@
 /** Evals: the Thread-level assessments of queued Triggers, and the Decisions they end with. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { liveTicket, threadKey } from './model.ts'
+import { isFeishuSourceId, liveTicket, threadKey } from './model.ts'
 import type { Decision, DecisionKind, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger } from './model.ts'
 import type { AssessmentOutcome, Candidate, Policy } from './ports.ts'
 import { said, type Reason } from './reasons.ts'
@@ -135,16 +135,41 @@ export class Evals extends EnginePart {
   assertExplicitTrigger(triggerId: string): void {
     const trigger = this.repo.triggers.get(triggerId)
     if (!trigger) throw new UserError('unknownTrigger')
+    const gate = this.reporterRequestGate(trigger)
+    if (gate.admissible && gate.strength === 'explicit') return
+    if (isFeishuSourceId(trigger.source) && gate.admissible && gate.basis.via === 'admission' && gate.basis.cell === 'listedUnaddressed') {
+      throw new UserError('notExplicit', { reason: 'feishuMentionRequired' })
+    }
+    throw new UserError('notExplicit')
+  }
+  /** The new message authorizes a retry of the stored review only. The original supplies its scope. */
+  reporterRetryRequest(originalId: string, retryId: string): Trigger {
+    const original = this.repo.triggers.get(originalId), retry = this.repo.triggers.get(retryId)
+    if (!original || !retry) throw new UserError('unknownTrigger')
+    if (!isFeishuSourceId(original.source) || !original.human || !retry.human || original.id === retry.id
+      || original.source !== retry.source
+      || !this.options.scope.scope(original).listened || !this.options.scope.scope(retry).listened
+      || original.actor.source !== retry.actor.source || original.actor.id !== retry.actor.id
+      || threadKey(original.threads[0]!) !== threadKey(retry.threads[0]!)) throw new UserError('invalidReporterRetry')
+    const gate = this.reporterRequestGate(retry)
+    if (!gate.admissible || !(gate.strength === 'explicit' || gate.basis.via === 'admission' && gate.basis.cell === 'listedUnaddressed')) {
+      throw new UserError('invalidReporterRetry')
+    }
+    const thread = this.thread(original.threads[0]!)
+    const originalGate = this.gate(original, thread, this.ticketsOnThread(thread))
+    if (!originalGate.admissible || originalGate.strength !== 'explicit') throw new UserError('notExplicit')
+    return retry
+  }
+  private reporterRequestGate(trigger: Trigger) {
     if (!trigger.human) throw new UserError('notExplicit')
     if (this.orchestratorHandled(trigger)) throw new UserError('conversationHandled')
     const decisions = this.repo.decisions.byThread(threadKey(trigger.threads[0]!))
-    if (decisions.some(decision => decision.triggerIds.includes(triggerId) && decision.kind !== 'unavailable')) {
+    if (decisions.some(decision => decision.triggerIds.includes(trigger.id) && decision.kind !== 'unavailable')) {
       throw new UserError('triggerDecided')
     }
     this.leftToWorkers(trigger)
     const thread = this.thread(trigger.threads[0]!)
-    const gate = this.gate(trigger, thread, this.ticketsOnThread(thread))
-    if (!gate.admissible || gate.strength !== 'explicit') throw new UserError('notExplicit')
+    return this.gate(trigger, thread, this.ticketsOnThread(thread))
   }
   /**
    * Decide a Trigger: the Eval that holds it, or a direct Eval of it alone when none does.

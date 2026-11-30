@@ -110,6 +110,7 @@ export class ReporterAutonomousRunError extends Error {
 }
 
 const digest = (value: unknown) => createHash('sha256').update(stableJson(value)).digest('hex')
+const runIdForKey = (idempotencyKey: string) => `auto-${digest(idempotencyKey).slice(0, 32)}`
 const clone = <T>(value: T): T => structuredClone(value)
 const now = () => new Date().toISOString()
 
@@ -141,7 +142,8 @@ export class ReporterAutonomousRuns {
     // Omit empty IDs so all unbound requests produce the same digest, including for saved runs.
     const request = { ...fields, ...(ticket_id ? { ticket_id } : {}) }
     const requestDigest = digest(request)
-    const prior = [...this.records.values()].find(record => record.request.idempotency_key === request.idempotency_key)
+    const id = runIdForKey(request.idempotency_key)
+    const prior = this.records.get(id)
     if (prior) {
       if (prior.digest !== requestDigest) throw new ReporterAutonomousRunError(409, 'idempotency_conflict', '幂等键已用于不同的 Reporter 请求')
       return this.view(prior)
@@ -159,7 +161,6 @@ export class ReporterAutonomousRuns {
       workspace = ticket.directory
     }
 
-    const id = `auto-${digest(request.idempotency_key).slice(0, 32)}`
     const sessionId = reporterSessionId(id)
     const scenarioId = request.permissions.simulation ? `scenario-${digest(id).slice(0, 32)}` : undefined
     if (scenarioId) this.host.reporter.registerScenario(this.scenario(request, scenarioId, actors))
@@ -175,6 +176,29 @@ export class ReporterAutonomousRuns {
       throw new ReporterAutonomousRunError(503, 'reporter_session_unavailable', '无法创建或启动 Reporter DSH Session')
     }
     return this.view(record)
+  }
+
+  /** Retry only the saved scope. Each human retry message gets one durable attempt, including after restart. */
+  async retryReview(originalKey: string, projectId: string, retry: Pick<Trigger, 'id' | 'at'>): Promise<ReporterAutonomousRunView> {
+    const original = this.records.get(runIdForKey(originalKey))
+    if (!original || original.request.project_source_id !== projectId || original.view.status !== 'failed') {
+      throw new ReporterAutonomousRunError(409, 'reporter_not_failed', '原请求在此项目中没有可重试的失败 Reporter 运行。')
+    }
+    const prefix = `${originalKey}:retry:`
+    const retrySuffix = `:retry:${digest(retry.id).slice(0, 32)}`
+    const idempotencyKey = originalKey + retrySuffix
+    const replay = [...this.records.values()].find(record => record.request.idempotency_key.endsWith(retrySuffix))
+    if (replay) {
+      if (replay.request.idempotency_key !== idempotencyKey) throw new ReporterAutonomousRunError(409, 'idempotency_conflict', '这条消息已用于重试另一项审查。')
+      return this.view(replay)
+    }
+    const attempts = [...this.records.values()].filter(record => record.request.idempotency_key.startsWith(prefix))
+    const existing = attempts.find(record => record.view.status !== 'failed')
+    if (existing) throw new ReporterAutonomousRunError(409, 'reporter_not_failed', `此审查已有状态为 ${existing.view.status} 的重试运行。`)
+    if ([original, ...attempts].some(record => Date.parse(retry.at) <= Date.parse(record.view.updated_at))) {
+      throw new ReporterAutonomousRunError(409, 'reporter_retry_too_early', '请选择上一次 Reporter 运行失败后用户新发的重试消息。')
+    }
+    return this.start({ ...original.request, idempotency_key: idempotencyKey })
   }
 
   list(): ReporterAutonomousRunView[] {

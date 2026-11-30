@@ -189,7 +189,7 @@ it('rejects inferred and machine Triggers when starting a Reporter', async () =>
   vi.stubEnv('DSH_SUPERAGENT_REPORTER_TOKEN', 'a-test-capability-with-more-than-32-characters')
   host = await startRuntime()
   const { runtime } = host
-  const inferred = feishu('reporter-inferred', '请看看这个页面。', { mentions: [] })
+  const inferred = feishu('reporter-inferred', '@agent-bot 请看看这个页面。', { mentions: [] })
   const machine = { ...feishu('reporter-machine', '@agent-bot 检查页面。'), human: false }
   runtime.receive(inferred)
   runtime.receive(machine)
@@ -198,11 +198,80 @@ it('rejects inferred and machine Triggers when starting a Reporter', async () =>
 
   const start = (trigger: Trigger) => host!.runTool(githubRouterId, 'orchestrator_reporter_start', { trigger_id: trigger.id,
     goal: trigger.text, mode: 'real-service', permissions: { read_only_service: true } })
-  await expect(start(inferred)).rejects.toMatchObject({ code: 'notExplicit' })
-  await expect(start(machine)).rejects.toMatchObject({ code: 'notExplicit' })
+  await expect(start(inferred)).rejects.toMatchObject({ code: 'notExplicit', values: { reason: 'feishuMentionRequired' },
+    message: expect.stringMatching(/allowlist.*no recorded @mention.*plain text.*select this bot.*new message/i) })
+  await expect(start(machine)).rejects.toMatchObject({ code: 'notExplicit', values: {} })
   await expect(host.runTool(githubRouterId, 'orchestrator_reporter_start', { trigger_id: 'missing-trigger', goal: '检查页面。',
     mode: 'real-service', permissions: { read_only_service: true } })).rejects.toMatchObject({ code: 'unknownTrigger' })
   expect(runtime.reporterRuns!.list()).toEqual([])
+})
+
+it('retries a failed review once for a new same-sender Feishu reply using the saved scope', async () => {
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_ENABLED', '1')
+  vi.stubEnv('DSH_SUPERAGENT_REPORTER_TOKEN', 'a-test-capability-with-more-than-32-characters')
+  host = await startRuntime()
+  const { runtime } = host
+  const original = feishu('original', '@agent-bot 请审查网页。')
+  runtime.receive(original)
+  const run = (name: string, args: Record<string, unknown>) => host!.runTool(githubRouterId, name, args)
+  const start = () => run('orchestrator_reporter_start', { trigger_id: original.id, goal: original.text, mode: 'browser', permissions: { browser: true } })
+  const retry = (message: Trigger) => run('orchestrator_reporter_retry', { original_trigger_id: original.id, retry_trigger_id: message.id })
+  await runtime.idle()
+  const first = await start()
+  runtime.reporterRuns!.sessionFailed(String(first.session_id), new Error('model failed'))
+  const failed = runtime.reporterRuns!.get(String(first.run_id))!
+  await expect(start()).resolves.toMatchObject({ started: false, run_id: first.run_id, status: 'failed' })
+
+  const followup = { mentions: [], root_id: original.meta.messageId, create_time: String(Date.parse(failed.updated_at) + 1) }
+  const again = feishu('retry', '模型报错了，你重试下吧。', followup)
+  const other = feishu('another-user', '重试', { ...followup, sender_id: 'ou_other' })
+  const elsewhere = feishu('another-thread', '重试', { ...followup, root_id: 'om_elsewhere' })
+  const earlier = feishu('too-early', '重试', { ...followup, create_time: String(Date.parse(failed.updated_at) - 1) })
+  for (const trigger of [again, other, elsewhere, earlier]) runtime.receive(trigger)
+  await expect(retry(other)).rejects.toMatchObject({ code: 'invalidReporterRetry' })
+  await expect(retry(elsewhere)).rejects.toMatchObject({ code: 'invalidReporterRetry' })
+  await expect(retry(earlier)).rejects.toMatchObject({ code: 'reporter_retry_too_early' })
+  const [second, duplicate] = await Promise.all([retry(again), retry(again)])
+  expect(second).toMatchObject({ status: 'running', project_source_id: 'github' })
+  expect(second.session_id).not.toBe(first.session_id)
+  expect(duplicate.run_id).toBe(second.run_id)
+  const request = runtime.store.get(KV.reporter.runs(String(first.run_id)))!.request
+  const saved = runtime.store.get(KV.reporter.runs(String(second.run_id)))!.request
+  expect(saved).toEqual({ ...request, idempotency_key: expect.any(String) })
+  await host.restart()
+  await expect(retry(again)).resolves.toMatchObject({ run_id: second.run_id, session_id: second.session_id })
+  const runs = host.runtime.reporterRuns!
+  const whileRunning = feishu('still-running', '请重试。', followup)
+  host.runtime.receive(whileRunning)
+  await expect(retry(whileRunning)).rejects.toMatchObject({ code: 'reporter_not_failed' })
+  runs.sessionFailed(String(second.session_id), new Error('model failed again'))
+  await expect(retry(again)).resolves.toMatchObject({ run_id: second.run_id, status: 'failed' })
+  const later = feishu('retry-again', '请再重试一次。', { ...followup,
+    create_time: String(Date.parse(runs.get(String(second.run_id))!.updated_at) + 1) })
+  host.runtime.receive(later)
+  const settings = host.runtime.store.settings()
+  const policy = settings.policy
+  host.runtime.store.saveSettings({ ...settings, policy: { ...policy, sources: { ...policy.sources, feishu: { ...policy.sources.feishu, allowed: [] } } } })
+  await expect(retry(later)).rejects.toMatchObject({ code: 'invalidReporterRetry' })
+  expect(runs.list()).toHaveLength(2)
+  host.runtime.store.saveSettings(settings)
+  await expect(retry(later)).resolves.toMatchObject({ status: 'running' })
+  expect(runs.list()).toHaveLength(3)
+})
+
+it('labels the authorized request as primary on a mixed Feishu candidate card', async () => {
+  host = await startRuntime()
+  const original = feishu('1', '@agent-bot 审查页面。')
+  const reply = feishu('2', '你重试下吧。', { mentions: [], root_id: original.meta.messageId })
+  await host.runtime.settings.pause(true, 'panel')
+  host.runtime.receive(original)
+  host.runtime.receive(reply)
+  await host.runtime.settings.pause(false, 'panel')
+  await host.runtime.pump()
+  await host.runtime.idle()
+  expect(host.relays(githubRouterId)).toContainEqual(expect.objectContaining({ trigger_id: original.id, strength: 'explicit',
+    batch: [expect.objectContaining({ trigger_id: reply.id })] }))
+  await expect(host.runTool(githubRouterId, 'orchestrator_eval', { trigger_id: reply.id })).rejects.toThrow('primary trigger_id on the candidate card')
 })
 
 it('binds only a same-project ticket with a usable workspace when starting Reporter from Feishu', async () => {
