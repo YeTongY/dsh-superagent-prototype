@@ -370,7 +370,8 @@ export class Runtime extends Service implements SourceHost {
         startReporter: async (triggerId: string, request: ReporterAutonomousRunStartRequest, expectedProjectId?: string) => {
           if (!this.reporterRuns) throw new ReporterAutonomousRunError(404, 'reporter_disabled', '自主 Reporter 未启用')
           const trigger = store.triggers.get(triggerId)
-          if (!trigger?.human || engine.candidate(triggerId)?.strength !== 'explicit') throw new UserError('notExplicit')
+          if (!trigger) throw new UserError('unknownTrigger')
+          engine.assertExplicitTrigger(triggerId)
           const projectSource = projectForTriggerId(triggerId)
           if (!expectedProjectId || projectSource !== expectedProjectId || !projectIds().includes(expectedProjectId)) {
             throw new UserError('crossProject', { expected: expectedProjectId ?? '', actual: projectSource ?? '' })

@@ -131,6 +131,21 @@ export class Evals extends EnginePart {
     const thread = this.holding(triggerId)
     return thread && this.candidateOf(thread)
   }
+  /** Refuse to use an explicit human Trigger for new work unless its current Policy Gate still admits it. */
+  assertExplicitTrigger(triggerId: string): void {
+    const trigger = this.repo.triggers.get(triggerId)
+    if (!trigger) throw new UserError('unknownTrigger')
+    if (!trigger.human) throw new UserError('notExplicit')
+    if (this.orchestratorHandled(trigger)) throw new UserError('conversationHandled')
+    const decisions = this.repo.decisions.byThread(threadKey(trigger.threads[0]!))
+    if (decisions.some(decision => decision.triggerIds.includes(triggerId) && decision.kind !== 'unavailable')) {
+      throw new UserError('triggerDecided')
+    }
+    this.leftToWorkers(trigger)
+    const thread = this.thread(trigger.threads[0]!)
+    const gate = this.gate(trigger, thread, this.ticketsOnThread(thread))
+    if (!gate.admissible || gate.strength !== 'explicit') throw new UserError('notExplicit')
+  }
   /**
    * Decide a Trigger: the Eval that holds it, or a direct Eval of it alone when none does.
    * @throws UserError when the Trigger is unknown or not admissible, `outcome.evalId` names an Eval that has finished, a

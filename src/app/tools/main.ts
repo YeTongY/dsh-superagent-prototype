@@ -210,7 +210,7 @@ export function mainTools(host: MainToolsHost, agent: Agent, projectId?: string)
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal), scope.projectId),
     ...(host.startReporter ? [tool({
       name: 'orchestrator_reporter_start',
-      description: '开启 DSH Reporter 做开放审查、测试或找未知问题；即使要求发现后修复也先确认。已知缺陷和明确实施交 Worker，禁止用 Worker 代替未启用的 Reporter。trigger_id 必须是仍可评估的人类 explicit Trigger，由 Runtime 确定项目；relay/finding 不授权。goal 保留原请求，仅启用已授权能力。无关联工单的开放或网页审查直接省略 ticket_id，仅绑定已关联的同项目工单。飞书可能需派工时保留原 Trigger，避免先 answer/clarify。',
+      description: '开启 DSH Reporter 做开放审查、测试或找未知问题；即使要求发现后修复也先确认。已知缺陷和明确实施交 Worker。trigger_id 必须是未处理、当前策略明确授权的人类 Trigger；无活动 Eval 时会重新校验。已答复、澄清或处理的 Trigger 不能重用。项目由 Runtime 确定；relay/finding 不授权。goal 保留原请求，仅启用已授权能力。无关联工单时省略 ticket_id；只能绑定同项目工单。飞书可能需派工时保留原 Trigger。',
       schema: ReporterStartSchema,
       execute: async ({ trigger_id, ticket_id, ...request }) => {
         const ticketId = optionalToolId(ticket_id)
