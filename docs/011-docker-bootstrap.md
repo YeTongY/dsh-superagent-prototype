@@ -80,16 +80,18 @@ DSH 启动日志可能打印带 `?token=...` 的登录 URL，因此 `docker comp
 
 确认 profile 后，首次在 DeepSeek Harness 的 Settings → Models 配置并选择模型。DSH 的 Models 页面会将 API key 放在 /data/dsh/.credentials.yaml，这是持久数据；同时保护宿主数据目录的读取权限。模型 key 也可由 Docker 运行时 Secret/环境变量提供，但不要放入 Dockerfile、Git 或被提交的 Compose 文件。
 
-## 可选真实浏览器
+## Reporter 浏览器
 
-默认镜像不下载浏览器。需要报告者实际操作管理页面时，构建时显式开启：
+GHCR 发布的 amd64 和 arm64 镜像均内置并启用 Reporter 浏览器。发布工作流会在两种架构上分别拉取同一摘要对应的镜像，用默认的 `node` 用户启动 Chromium 并截图。部署端若覆盖 `DSH_SUPERAGENT_REPORTER_BROWSER`，请将其设为 `1` 以启用浏览器。
+
+自行构建镜像时，浏览器安装仍为可选项。需要 Reporter 操作管理页面时，运行以下命令。
 
 ```sh
 docker compose build --build-arg REPORTER_BROWSER=1
 docker compose up -d
 ```
 
-该构建安装固定 Playwright 版本对应的 Chromium 与系统依赖，仍以 `node` 用户运行。使用默认镜像启动浏览器测试会明确报告依赖不可用，不会把只读 HTTP 结果写成 UI 验收通过。浏览器进程使用临时上下文，结束后关闭，不读取或修改宿主 Firefox 配置；VPN 仍由宿主提供。
+构建参数会安装与项目 Playwright 版本匹配的 Chromium 和系统依赖，同时设置运行时开关。浏览器进程以 `node` 用户使用临时上下文，结束后关闭。VPN 由宿主提供。
 
 页面认证通过当前 DSH 官方 Connection 接口取得临时登录地址，并在浏览器内部完成 Cookie 交换，登录地址不会交给模型或普通日志。浏览器模型只接收管理面板的有界可访问树和结构化动作结果，不接收认证配置。浏览器安装会增加镜像体积和运行内存；应分别记录接口、UI、仿真和真实平台的测试证据。
 

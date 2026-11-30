@@ -21,6 +21,8 @@ jobs:
     if: github.event.deleted != true
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: 检出源码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,6 +59,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: 构建并推送镜像
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -66,8 +69,46 @@ jobs:
           labels: ${{ steps.metadata.outputs.labels }}
           annotations: ${{ steps.metadata.outputs.annotations }}
           build-args: |
+            REPORTER_BROWSER=1
             APP_COMMIT=${{ github.sha }}
             BUILD_TIME=${{ fromJSON(steps.metadata.outputs.json).labels['org.opencontainers.image.created'] }}
             APP_IMAGE=${{ fromJSON(steps.metadata.outputs.json).tags[0] }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  verify-browser:
+    needs: publish
+    permissions:
+      packages: read
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - name: 登录 GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 用发布镜像中的 Chromium 截图
+        env:
+          IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}@${IMAGE_DIGEST}"
+          docker run --rm -i --network none --entrypoint node "$image" --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import { chromium } from 'playwright'
+
+          assert.equal(process.env.DSH_SUPERAGENT_REPORTER_BROWSER, '1')
+          const browser = await chromium.launch({ headless: true })
+          try {
+            const page = await browser.newPage()
+            await page.setContent('<h1>Reporter</h1>')
+            assert.ok((await page.screenshot()).length > 0)
+          } finally {
+            await browser.close()
+          }
+          JS
