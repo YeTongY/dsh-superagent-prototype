@@ -39,7 +39,7 @@ export interface HttpHost {
   readonly sources: SourceRegistry
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'preview' | 'save' | 'defaultChanged'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'projectOrchestrators'>
-  readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'> & Partial<Pick<Settings, 'createProject'>>
+  readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'> & Partial<Pick<Settings, 'createProject' | 'createFeishuBot'>>
   readonly engine: EngineForPeople
   readonly executor: Pick<DshExecutor, 'activeCount'>
   readonly health: Record<string, Health>
@@ -55,6 +55,7 @@ export interface HttpHost {
   readonly deployment: Deployment
   readonly setupProblem?: SetupProblem | undefined
   readonly feishuProblem?: SetupProblem | undefined
+  readonly feishuProblems?: Record<string, SetupProblem>
   configured(): boolean
   links(): LinkTarget
   ticketEnvironment(ticket: Ticket): Variable[]
@@ -109,7 +110,11 @@ function setupView(runtime: HttpHost) {
   const resolved = runtime.configured() ? runtime.deployment : undefined
   return {
     machine: machineView(runtime.machine), problem: runtime.setupProblem ?? null, feishuProblem: runtime.feishuProblem ?? null,
-    accounts: resolved ? { repository: resolved.repository, agent: resolved.github.login, feishu: resolved.feishu ? { appId: resolved.feishu.appId, brand: resolved.feishu.brand, botId: resolved.feishu.botId, name: resolved.feishu.name } : null } : null,
+    feishuProblems: resolved?.feishuProblems ?? runtime.feishuProblems ?? {},
+    accounts: resolved ? { repository: resolved.repository, agent: resolved.github.login,
+      feishu: resolved.feishu ? { appId: resolved.feishu.appId, brand: resolved.feishu.brand, botId: resolved.feishu.botId, name: resolved.feishu.name } : null,
+      feishuBots: Object.fromEntries(Object.entries(resolved.feishuBots ?? {}).map(([id, bot]) => [id,
+        { appId: bot.appId, brand: bot.brand, botId: bot.botId, name: bot.name }])) } : null,
   }
 }
 /** Build the `/orchestrator/api/state` response consumed by the management panel and `scripts/dsh-superagent status` (`docs/006-deployment.md`). */
@@ -121,7 +126,7 @@ export function stateView(runtime: HttpHost) {
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links() })
 const setupState = (runtime: HttpHost): SetupState => ({ deployment: runtime.configured() ? runtime.deployment : undefined,
-  problem: runtime.setupProblem, feishuProblem: runtime.feishuProblem })
+  problem: runtime.setupProblem, feishuProblem: runtime.feishuProblem, feishuProblems: runtime.feishuProblems })
 export type StateView = ReturnType<typeof stateView>
 /** Builds a ticket's detail view; `environment` is empty while waiting for setup because it requires the resolved deployment. */
 function ticketPage(runtime: HttpHost, id: string) {
@@ -167,13 +172,19 @@ function routes(runtime: HttpHost): Routes {
     'GET reporter': () => ({ enabled: !!runtime.reporterRuns, runs: runtime.reporterRuns?.list() ?? [] }),
     'GET state': () => stateView(runtime),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
-      executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),
+      executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem,
+      runtime.feishuProblems ?? (runtime.feishuProblem ? { feishu: runtime.feishuProblem } : {})),
     'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),
     'GET sources': () => sourcesStatus(views(runtime), runtime.health, setupState(runtime)),
     'POST projects': async ({ body }) => {
       const input = z.object({ provider: z.enum(['github', 'gitlab']), config: z.record(z.string(), z.unknown()), enabled: z.boolean().default(true) }).strict().parse(await body())
       if (!runtime.settings.createProject) throw new RouteError(404, 'Project management unavailable')
       return runtime.settings.createProject(input.provider, input.config, input.enabled)
+    },
+    'POST feishu-bots': async ({ body }) => {
+      const input = z.object({ config: z.record(z.string(), z.unknown()), enabled: z.boolean().default(true) }).strict().parse(await body())
+      if (!runtime.settings.createFeishuBot) throw new RouteError(404, 'Feishu bot management unavailable')
+      return runtime.settings.createFeishuBot(input.config, input.enabled)
     },
     'GET settings': () => settingsView(store, runtime.sources, runtime.health, setupState(runtime), runtime.machine.stateDir,
       runtime.sessions.projectOrchestrators()),

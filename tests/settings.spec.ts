@@ -6,7 +6,8 @@ import { Setup } from '../src/app/setup.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
 import { policyHistory } from '../src/app/settings-history.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
-import { policyVersion } from '../src/policy.ts'
+import { policyVersion, SettingsSchema } from '../src/policy.ts'
+import { feishuSourceId } from '../src/sources/feishu-trigger.ts'
 
 let h: Host | undefined
 afterEach(async () => { await h?.stop(); h = undefined })
@@ -100,6 +101,42 @@ it('records nothing for a pause that changes nothing, refuses a sync while setup
   await expect(settings.sync('feishu')).rejects.toThrow(new UserError('nothingToSync', { source: 'feishu' }))
   vi.mocked(Setup.prototype.configured).mockRestore()
   expect(() => settings.block('source:x')).toThrow(new UserError('unknownBlock', { block: 'source:x' }))
+})
+
+it('allows one repository across multiple chats but rejects the same chat and repository through another bot', async () => {
+  h = await startRuntime()
+  const { settings, store } = h.runtime
+  const initial = settings.block('source:feishu')
+  const base = initial.value as { enabled: boolean; config: Record<string, unknown> }
+  await settings.save('source:feishu', { ...base, enabled: false, config: {
+    ...base.config, chats: [{ chatId: 'oc_shared', projectSourceId: 'github', listen: 'all' }],
+  } }, initial.revision, 'panel')
+  const id = feishuSourceId('cli_second')
+  const config = { cli: '', chats: [{ chatId: 'oc_shared', projectSourceId: 'github', listen: 'all' }] }
+  await expect(settings.save(`source:${id}`, { kind: 'feishu', enabled: false, config }, store.blockRevision(`source:${id}`), 'panel'))
+    .rejects.toMatchObject({ code: 'feishuChatProjectConflict', values: { chatId: 'oc_shared', projectSourceId: 'github', otherSource: 'feishu' } })
+  await expect(settings.save(`source:${id}`, { kind: 'feishu', enabled: false,
+    config: { ...config, chats: [{ chatId: 'oc_shared', projectSourceId: 'gitlab', listen: 'all' }] } }, store.blockRevision(`source:${id}`), 'panel'))
+    .resolves.toMatchObject({ saved: true })
+})
+
+it('rejects a conflicting bot created through the add-bot API path', async () => {
+  h = await startRuntime()
+  const { runtime } = h
+  const current = runtime.store.settings()
+  runtime.store.saveSettings(SettingsSchema.parse({ ...current, sources: { ...current.sources,
+    feishu: { ...current.sources.feishu!, config: { ...current.sources.feishu!.config,
+      chats: [{ chatId: 'oc_shared', projectSourceId: 'github', listen: 'all' }] } },
+  } }))
+  vi.spyOn(runtime.setup, 'resolveFeishuBotForCreate').mockResolvedValue({ id: 'feishu-unused', cli: '/bin/false', appId: 'cli_second',
+    botId: 'ou_second', brand: 'lark', name: 'Second Bot' })
+  vi.spyOn(runtime.setup, 'checkAccounts').mockResolvedValue()
+  await expect(runtime.settings.createFeishuBot({ cli: '/bin/false', chats: [
+    { chatId: 'oc_shared', projectSourceId: 'github', listen: 'all' },
+  ] })).rejects.toMatchObject({ code: 'feishuChatProjectConflict', values: {
+    chatId: 'oc_shared', projectSourceId: 'github', otherSource: 'feishu',
+  } })
+  expect(runtime.store.settings().sources).not.toHaveProperty(feishuSourceId('cli_second'))
 })
 
 it('saves all role models as one block without restarting or notifying the Orchestrator', async () => {

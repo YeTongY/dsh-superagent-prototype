@@ -50,9 +50,13 @@ export const GithubAccountsSchema = z.object({
   configDir: z.string().trim().refine(value => value.startsWith('/'), '配置目录必须是绝对路径').optional(),
   environment: ProjectEnvironmentSchema.unwrap().optional(),
 })
-export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
+export const FeishuBotSchema = z.object({ cli: z.string().trim().default(''),
+  configDir: z.preprocess(value => value === '' ? undefined : value,
+    z.string().trim().refine(value => value.startsWith('/'), '配置目录必须是绝对路径').optional()),
+  dataDir: z.preprocess(value => value === '' ? undefined : value,
+    z.string().trim().refine(value => value.startsWith('/'), '数据目录必须是绝对路径').optional()) })
 /** Source configuration keys that affect deployment setup and trigger a restart when changed. */
-export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape), gitlab: ['repository', 'host', 'cli', 'configDir', 'environment'], feishu: Object.keys(FeishuBotSchema.shape) }
+export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape), gitlab: ['repository', 'host', 'cli', 'configDir', 'environment'], feishu: ['cli', 'configDir', 'dataDir'] }
 
 export interface Deployment extends Machine {
   projects?: Record<string, ResolvedProject>
@@ -61,8 +65,10 @@ export interface Deployment extends Machine {
   repository: string
   github: { cli: string; login: string; noreply: string }
   feishu?: FeishuBot
+  feishuBots?: Record<string, FeishuBot>
+  feishuProblems?: Record<string, import('./setup.ts').SetupProblem>
 }
-export interface FeishuBot { cli: string; appId: string; brand: 'feishu' | 'lark'; botId: string; name: string }
+export interface FeishuBot { id?: string; cli: string; appId: string; brand: 'feishu' | 'lark'; botId: string; name: string; configDir?: string; dataDir?: string }
 
 /** Resolve a command name or absolute path to an executable file, ignoring the worker shim directory. */
 export function executable(name: string, path: string, exclude?: string): string {
@@ -121,12 +127,16 @@ const BotInfo = z.object({ bot: z.object({ open_id: z.string().regex(/^ou_[A-Za-
  * Workers invoke this CLI as `lark-cli`, so a CLI that also permits a user identity would let workers act as that user.
  */
 export async function resolveFeishuBot(machine: Machine, feishu: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<FeishuBot | undefined> {
-  const { cli: name } = FeishuBotSchema.parse(feishu ?? {})
+  let config: ReturnType<typeof FeishuBotSchema.parse>
+  try { config = FeishuBotSchema.parse(feishu ?? {}) }
+  catch (error) { throw new SetupError('feishuCliFailed', { output: reason(error) }) }
+  const { cli: name } = config
   if (!name) return undefined
   const fail = (error: unknown): never => { throw error instanceof SetupError ? error : new SetupError('feishuCliFailed', { output: reason(error) }) }
   let cli = ''
   try { cli = executable(name, path, workerBin(machine.stateDir)) } catch (error) { fail(error) }
-  const run = (...args: string[]): Promise<string> => probe(['env', 'LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1', 'LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1', cli, ...args]).catch(fail)
+  const run = (...args: string[]): Promise<string> => probe(['env', 'LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1', 'LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1',
+    ...(config.configDir ? [`LARKSUITE_CLI_CONFIG_DIR=${config.configDir}`] : []), ...(config.dataDir ? [`LARKSUITE_CLI_DATA_DIR=${config.dataDir}`] : []), cli, ...args]).catch(fail)
   const text = await run('auth', 'status')
   const status = parsed(AuthStatus, text.slice(text.indexOf('{')))
   if (!status) return fail(new SetupError('feishuNoApp'))
@@ -136,5 +146,6 @@ export async function resolveFeishuBot(machine: Machine, feishu: unknown, probe:
   // `--format json` unwraps only `data`, whereas this endpoint returns the payload under `bot`.
   const info = parsed(BotInfo, (await run('api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot', '--format', 'ndjson')).split('\n')[0] ?? '')
   if (!info) return fail(new SetupError('feishuNoBot'))
-  return { cli, appId: status.appId, brand: status.brand, botId: info.bot.open_id, name: info.bot.app_name }
+  return { cli, appId: status.appId, brand: status.brand, botId: info.bot.open_id, name: info.bot.app_name,
+    ...(config.configDir ? { configDir: config.configDir } : {}), ...(config.dataDir ? { dataDir: config.dataDir } : {}) }
 }

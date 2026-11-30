@@ -11,7 +11,7 @@ import { realpathSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
-import { key, liveTicket, type Ticket } from '../core/index.ts'
+import { isFeishuSourceId, key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
@@ -189,7 +189,8 @@ export class Sessions {
     host.effects.handle('notice', async (payload, name) => {
       // Historical Feishu settings notices linked to a global settings resource that project sessions cannot read.
       // The new save path does not enqueue them; consume old rows so they do not retry forever or expose bot settings.
-      if ((payload.name ?? name) === 'settings:source:feishu') return
+      const noticeName = payload.name ?? name
+      if (/^settings:source:(?:feishu|feishu-[a-f0-9]{24})$/.test(noticeName)) return
       const projectId = payload.projectId ?? this.projectFromNotice(name, payload)
       if (projectId) {
         await this.ensureEffectProject(projectId)
@@ -391,6 +392,8 @@ export class Sessions {
   }
   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
   notify(name: string, value: Record<string, unknown>, summary: string, projectId?: string): void {
+    const sourceBlock = /^settings:source:(.+)$/.exec(name)?.[1]
+    if ((sourceBlock && isFeishuSourceId(sourceBlock)) || (projectId && isFeishuSourceId(projectId))) return
     if (projectId && this.host.projectSources().some(project => project.id === projectId)) {
       this.host.effects.enqueue('notice', this.noticeKey(projectId, name), { name, projectId, value, summary })
       return
@@ -574,7 +577,7 @@ export class Sessions {
       }
     }
     const sourceBlock = /^settings:source:(.+)$/.exec(name)?.[1]
-    if (sourceBlock && sourceBlock !== 'feishu' && this.host.projectSources().some(project => project.id === sourceBlock)) {
+    if (sourceBlock && !isFeishuSourceId(sourceBlock) && this.host.projectSources().some(project => project.id === sourceBlock)) {
       owners.add(sourceBlock)
     }
     if (owners.size > 1) throw new Error(`Conflicting ProjectSource references for queued notice ${name}`)
@@ -582,7 +585,7 @@ export class Sessions {
     return undefined
   }
   private isLegacyGlobalNotice(name: string): boolean {
-    return name === 'prompts' || name === 'settings' || /^settings:(?:policy|eval|executor|pause|source:feishu)$/.test(name)
+    return name === 'prompts' || name === 'settings' || /^settings:(?:policy|eval|executor|pause|source:(?:feishu|feishu-[a-f0-9]{24}))$/.test(name)
   }
   private ticketOf(agent: Agent): Ticket | undefined {
     const ticketId = ticketOfSession(agent.id)

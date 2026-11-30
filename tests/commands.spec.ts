@@ -32,6 +32,19 @@ describe('account-isolated operations', () => {
   it('refuses Feishu commands when the deployment has no Feishu bot', async () => {
     await expect(new Commands(() => testDeployment({ feishu: undefined }), {}, new AbortController().signal).lark(['im', '+chat-list'])).rejects.toThrow('The Feishu Source has no working bot CLI')
   })
+  it('binds Feishu commands to one bot and forwards its isolated CLI directories', async () => {
+    const first = '/tmp/first-lark-cli', second = '/tmp/second-lark-cli'
+    const configured = testDeployment({ feishuBots: {
+      'feishu-aaaaaaaaaaaaaaaaaaaaaaaa': { id: 'feishu-aaaaaaaaaaaaaaaaaaaaaaaa', cli: first, appId: 'cli_a', botId: 'ou_a', brand: 'feishu', name: 'First', configDir: '/config/first', dataDir: '/data/first' },
+      'feishu-bbbbbbbbbbbbbbbbbbbbbbbb': { id: 'feishu-bbbbbbbbbbbbbbbbbbbbbbbb', cli: second, appId: 'cli_b', botId: 'ou_b', brand: 'lark', name: 'Second', configDir: '/config/second', dataDir: '/data/second' },
+    } })
+    const commands = new Commands(() => configured, {}, new AbortController().signal)
+    const selected = commands.forSource('feishu-aaaaaaaaaaaaaaaaaaaaaaaa')
+    expect(selected.deployment.feishu?.appId).toBe('cli_a')
+    expect(await selected.run('/bin/sh', ['-c', 'printf "%s|%s" "$LARKSUITE_CLI_CONFIG_DIR" "$LARKSUITE_CLI_DATA_DIR"']))
+      .toBe('/config/first|/data/first')
+    expect(() => commands.forSource('feishu-cccccccccccccccccccccccc')).toThrow('飞书机器人尚未完成部署检查')
+  })
   it('reconciles an uncertain GitHub send with its stable marker', async () => {
     const commands = new Commands(() => deployment, {}, new AbortController().signal)
     vi.spyOn(commands,'pages').mockResolvedValue([{ body:'<!-- dsh-superagent:stable-operation -->',user:{login:'agent-bot'} }])

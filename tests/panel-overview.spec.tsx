@@ -5,6 +5,7 @@ import { en, zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, all, find, tab, click, text } from './fixtures/panel.tsx'
 import { server, droppedReply, threadSummary } from './fixtures/panel-server.ts'
 import type { ReporterAutonomousRunView } from '../src/reporter/autonomous.ts'
+import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 
 usePanel()
 it('leads the overview with the pending Tickets, then problems, the last day and the Executor, each linking to its stage', async () => {
@@ -96,6 +97,36 @@ it('offers the step that fixes a settings problem as a button on the overview', 
   await click(zh.actionAddAllowed)
   expect(tab(zh['tab.settings']).getAttribute('aria-selected')).toBe('true')
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.eval'])
+})
+
+it('opens the settings card for the Feishu bot with a setup problem', async () => {
+  const source = 'feishu-aaaaaaaaaaaaaaaaaaaaaaaa'
+  server.setup.feishuProblems = { [source]: { place: 'feishu', code: 'feishuNoApp', values: {}, detail: 'Bot setup failed' } }
+  server.settings.sources[source] = { kind: 'feishu', enabled: true, config: { cli: '/bin/lark-bot', name: 'Second Bot', chats: [] } }
+  await mount()
+  await click('飞书机器人检查未通过，飞书接入已暂停')
+  expect(tab(zh['tab.settings']).getAttribute('aria-selected')).toBe('true')
+  expect(text()).toContain('Second Bot')
+})
+
+it('names both Feishu bots in reply actions and outgoing failure alerts', async () => {
+  const source = 'feishu-aaaaaaaaaaaaaaaaaaaaaaaa'
+  const name = 'Frontend Bot'
+  server.setup.accounts!.feishuBots[source] = { appId: 'front_app', brand: 'feishu', botId: 'ou_front', name }
+  const person = server.person[0]!
+  const channel = { ...person.reply!, source }
+  server.person[0] = { ...person, reply: channel }
+  server.ticketDetails.t1 = { ...server.ticketDetails.t1!, attention: person.attention, channels: [channel] }
+  server.failing = ['feishu', source].map(id => ({ id, channel: feishuChannel('oc_1', 'om_root', false, id), text: 'reply', attempts: 4,
+    error: 'HTTP 502 from Feishu' }))
+  await mount(en)
+  expect(all('.dt-ticket-actions a').map(link => link.textContent)).toEqual([`Reply in ${name}`])
+  expect(all('.dt-att-what').map(item => item.textContent)).toEqual(expect.arrayContaining([
+    'Widgets Bot reply failing (retried 4 times)', 'Frontend Bot reply failing (retried 4 times)',
+  ]))
+  expect(text()).not.toContain(source)
+  await click(person.title)
+  expect(all('.dt-banner-actions a').map(link => [link.textContent, link.getAttribute('href')])).toEqual([[`Reply in ${name}`, channel.url]])
 })
 
 it('counts the messages not sent in the last day, linking to the Source status, and shows nothing when there are none', async () => {

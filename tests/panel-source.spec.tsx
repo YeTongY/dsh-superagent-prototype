@@ -2,7 +2,9 @@
 // The Source status and settings.
 import { act } from 'react'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { zh } from '../src/client/locales.ts'
+import { en, zh } from '../src/client/locales.ts'
+import { projectSourceId } from '../src/project-source.ts'
+import { feishuKind } from '../src/sources/feishu.ts'
 import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field, at } from './fixtures/panel.tsx'
 import { server, problemOf, droppedReply } from './fixtures/panel-server.ts'
 
@@ -383,4 +385,292 @@ it('reads the settings again as soon as dsh-superagent answers after a save rest
   expect(server.requests.filter(request => request.path === 'settings').length).toBeGreaterThan(reads)
   expect(field('GitHub CLI 路径').matches(':disabled')).toBe(false)
   expect(field<HTMLInputElement>('GitHub CLI 路径').value).toBe('/opt/bin/gh-agent')
+})
+
+it('adds a Feishu bot from settings, reports validation failure, and opens its scope after creation', async () => {
+  await mount()
+  await click(tab(zh['tab.settings']))
+  await click(zh.addFeishuBot)
+  expect(document.querySelector('[role="dialog"] .dt-hint')?.textContent).toBe(zh.addFeishuBotHint)
+  expect(all('[role="dialog"] input').map(input => input.getAttribute('placeholder'))).toEqual([
+    zh.addFeishuBotNamePlaceholder, 'lark-cli', '/srv/superagent/lark/bot-a/config', '/srv/superagent/lark/bot-a/data',
+  ])
+  await type(field<HTMLInputElement>(zh.addFeishuBotName), '前端助手')
+  await type(field<HTMLInputElement>(zh.addFeishuBotCli), '/usr/bin/lark-cli-front')
+  await type(field<HTMLInputElement>(zh.addFeishuBotConfigDir), '/srv/superagent/lark/front/config')
+  await type(field<HTMLInputElement>(zh.addFeishuBotDataDir), '/srv/superagent/lark/front/data')
+  server.feishuBotError = 'lark-cli 探测失败'
+  await click(zh.addFeishuBotSubmit)
+  expect(document.querySelector('[role="dialog"] [role="alert"]')?.textContent).toContain('lark-cli 探测失败')
+  await click(zh.cancel)
+  await click(zh.addFeishuBot)
+  expect(document.querySelector('[role="dialog"] [role="alert"]')).toBeNull()
+  expect(field<HTMLInputElement>(zh.addFeishuBotName).value).toBe('前端助手')
+  delete server.feishuBotError
+  await click(zh.addFeishuBotSubmit)
+  const botId = Object.keys(server.settings.sources).find(id => id.startsWith('feishu-'))!
+  expect(server.requests.find(request => request.path === 'feishu-bots')).toMatchObject({ method: 'POST', body: {
+    enabled: true, config: { name: '前端助手', cli: '/usr/bin/lark-cli-front', configDir: '/srv/superagent/lark/front/config',
+      dataDir: '/srv/superagent/lark/front/data' },
+  } })
+  expect(document.querySelector('.dt-scope-banner')?.textContent).toContain('前端助手')
+  expect([...document.querySelectorAll<HTMLElement>('.dt-scope-tab')].find(item => item.getAttribute('aria-selected') === 'true')?.textContent)
+    .toContain('前端助手')
+  expect(server.requests.some(request => request.path === `settings/source:${botId}`)).toBe(false)
+})
+
+it('manages chat and direct-message bindings across bot scopes without writing another bot configuration', async () => {
+  const repoId = 'github'
+  const secondId = 'feishu-0123456789abcdef01234567'
+  const first = server.settings.sources.feishu!
+  const secondConfig = feishuKind.schema.parse({ name: '前端助手', cli: '/usr/bin/lark-cli-front', directMessages: true,
+    directProjectSourceId: repoId, chats: [{ chatId: 'oc_front', projectSourceId: repoId, listen: 'all' }] })
+  server.settings = { ...server.settings, sources: { ...server.settings.sources,
+    feishu: { ...first, config: { ...first.config, chats: [{ chatId: 'oc_team', projectSourceId: repoId, listen: 'mentions' }] } },
+    [secondId]: { kind: 'feishu', enabled: true, config: secondConfig },
+    [repoId]: { kind: 'github', enabled: true, config: { repository: 'acme/widgets', cli: 'gh-agent' } },
+  }, policy: { ...server.settings.policy, sources: { ...server.settings.policy.sources,
+    [secondId]: { allowed: [], admission: {} } } } }
+  server.setup = { ...server.setup, accounts: { ...server.setup.accounts!, feishuBots: { ...server.setup.accounts!.feishuBots,
+    [secondId]: { appId: 'front_app', brand: 'feishu', botId: 'ou_front', name: '前端助手' } } } }
+  server.joinedByBot = { [secondId]: { oc_next: '待绑定群' } }
+  server.projectOrchestrators = [{ project_source_id: repoId, repository: 'acme/widgets', session_id: 'router-widgets',
+    status: 'running', enabled: true, ready: true }]
+  await mount()
+  await click(tab(zh['tab.settings']))
+  await click(find('acme/widgets', '.dt-scope-tab-name'))
+  const repoCard = [...document.querySelectorAll('.dt-card')].find(card => card.textContent?.includes(zh.repoFeishuTitle))!
+  expect(repoCard.textContent).toContain('团队群')
+  expect(repoCard.textContent).toContain('oc_team')
+  expect(repoCard.textContent).toContain('另一个群')
+  expect(repoCard.textContent).toContain('oc_front')
+  expect(repoCard.textContent).toContain('前端助手')
+  expect(repoCard.textContent).toContain(zh.repoFeishuDirectTitle)
+  const botPicker = repoCard.querySelector<HTMLSelectElement>(`select[aria-label="${zh.repoFeishuSelectBot}"]`)!
+  await type(botPicker, secondId)
+  await click(find(zh.repoFeishuRefreshChats, '.dt-card button'))
+  expect(server.requests.find(request => request.path === `sources/${secondId}/labels`)).toMatchObject({ method: 'POST' })
+  expect(repoCard.textContent).toContain('待绑定群')
+  const chatPicker = repoCard.querySelector<HTMLSelectElement>(`select[aria-label="${zh.repoFeishuBindChat}"]`)!
+  await type(chatPicker, 'oc_next')
+  await click(find(zh.repoFeishuBindSubmit, '.dt-card button'))
+  expect(server.settings.sources[secondId]!.config).toMatchObject({ chats: expect.arrayContaining([
+    { chatId: 'oc_next', projectSourceId: repoId, listen: 'mentions' },
+  ]) })
+  expect(server.requests.find(request => request.path === `settings/source:${secondId}`)).toMatchObject({ method: 'PUT' })
+  expect(server.requests.some(request => request.path === 'settings/source:feishu')).toBe(false)
+  await click(zh.repoFeishuManageGlobal)
+  const botCard = document.getElementById(`dt-source-${secondId}`)!
+  expect(botCard.querySelector('.dt-card-sub')?.textContent).toBe('前端助手')
+  const directProject = field<HTMLSelectElement>('私聊关联仓库')
+  expect(directProject).toBeInstanceOf(HTMLSelectElement)
+  expect(directProject.value).toBe(repoId)
+  expect(directProject.options[0]?.textContent).toBe('不指定（仅单仓库时自动兼容）')
+  await type(directProject, '')
+  await act(async () => { botCard.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
+  expect(server.settings.sources[secondId]!.config).toMatchObject({ directMessages: true })
+  expect(server.settings.sources[secondId]!.config.directProjectSourceId).toBeUndefined()
+  expect(server.requests.filter(request => request.path === `settings/source:${secondId}` && request.method === 'PUT')).toHaveLength(2)
+  await type(directProject, repoId)
+  await act(async () => { botCard.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
+  expect(server.settings.sources[secondId]!.config.directProjectSourceId).toBe(repoId)
+  const policyCard = [...document.querySelectorAll<HTMLFormElement>('.dt-card')]
+    .find(card => card.textContent?.includes(zh.feishuPolicyTitle))!
+  await click([...policyCard.querySelectorAll<HTMLButtonElement>('.dt-part button')].find(button => button.textContent === '添加')!)
+  const member = policyCard.querySelector('.dt-part .dt-rows-item:last-child')!
+  await type(member.querySelector<HTMLInputElement>('input[aria-label="open_id"]')!, 'ou_front_member')
+  await type(member.querySelector<HTMLInputElement>('input[aria-label="备注名"]')!, '前端成员')
+  await act(async () => { policyCard.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
+  expect(server.settings.policy.sources[secondId]!.allowed).toContainEqual({ id: 'ou_front_member', name: '前端成员' })
+  expect(server.settings.policy.sources.feishu!.allowed).toEqual([{ id: 'ou_alice', name: 'Alice' }])
+})
+
+it('distinguishes Feishu bots on the connection status page when several are configured', async () => {
+  const botId = 'feishu-0123456789abcdef01234567'
+  const unnamedId = 'feishu-aaaaaaaaaaaaaaaaaaaaaaaa'
+  server.settings.sources[botId] = { kind: 'feishu', enabled: true, config: { name: '前端助手', cli: 'lark-cli-front', chats: [] } }
+  server.settings.sources[unnamedId] = { kind: 'feishu', enabled: false, config: { cli: 'lark-cli' } }
+  server.setup = { ...server.setup, accounts: { ...server.setup.accounts!, feishuBots: { ...server.setup.accounts!.feishuBots,
+    [botId]: { appId: 'front_app', brand: 'feishu', botId: 'ou_front', name: '前端助手' } } } }
+  await mount()
+  await click(tab(zh['tab.source']))
+  expect(all('.dt-row-name').map(item => item.textContent)).toContain('飞书')
+  expect(all('.dt-row-title .dt-card-sub').map(item => item.textContent)).toEqual(['Widgets Bot', '前端助手', unnamedId])
+})
+
+it('shows a labelled direct-message repository dropdown only when needed, even with long repository names', async () => {
+  const projects = ['acme/first-repository-with-a-long-name', 'acme/second-repository-with-a-long-name',
+    'acme/third-repository-with-a-long-name'].map(project => {
+    const id = projectSourceId('github', 'github.com', project)
+    return { id, project, provider: 'github' as const, host: 'github.com', cli: 'gh', login: 'agent', noreply: '' }
+  })
+  server.projects = Object.fromEntries(projects.map(project => [project.id, project]))
+  server.settings.sources.feishu!.config.directMessages = false
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount(en)
+  await click(find('Feishu', '.dt-scope-tab-name'))
+  const label = 'Direct-message repository'
+  expect(all('#dt-source-feishu label').some(item => item.textContent === label)).toBe(false)
+  await click('Direct messages')
+  const dropdown = field<HTMLSelectElement>(label)
+  expect(dropdown).toBeInstanceOf(HTMLSelectElement)
+  expect(dropdown.options[0]!.textContent).toBe('Unset (single-repo compatibility only)')
+  expect([...dropdown.options].slice(1).map(option => option.textContent).sort()).toEqual(projects
+    .map(project => `${project.project} (GitHub)`).sort())
+  await type(dropdown, projects[1]!.id)
+  await click('Direct messages')
+  expect(field<HTMLSelectElement>(label).value).toBe(projects[1]!.id)
+  await type(dropdown, '')
+  expect(document.getElementById(dropdown.id)).toBeNull()
+})
+
+it('keeps short Source selects segmented and switches longer ones to a dropdown automatically', async () => {
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount(en)
+  await click(find('Feishu', '.dt-scope-tab-name'))
+  const label = 'Other chats (legacy)'
+  expect(document.querySelector(`[role="tablist"][aria-label="${label}"]`)?.querySelectorAll('[role="tab"]')).toHaveLength(2)
+  const original = feishuKind.fieldsFor!.bind(feishuKind)
+  const fields = vi.spyOn(feishuKind, 'fieldsFor').mockImplementation((deployment, config) => original(deployment, config).map(field =>
+    field.key === 'otherChats' && field.type === 'select' ? { ...field, options: [...field.options,
+      { value: 'option3', label: { zh: '选项三', en: 'Option three' } }, { value: 'option4', label: { zh: '选项四', en: 'Option four' } },
+    ] } : field))
+  onTestFinished(() => { fields.mockRestore() })
+  await remount(en)
+  await click(find('Feishu', '.dt-scope-tab-name'))
+  expect(field<HTMLSelectElement>(label).options).toHaveLength(4)
+})
+
+it.each(['disabled', 'setup problem', 'becomes unavailable'] as const)('uses the healthy bot for chat binding and refresh when the default is %s',
+  async state => {
+    const botId = 'feishu-0123456789abcdef01234567'
+    if (state === 'disabled') server.settings.sources.feishu!.enabled = false
+    if (state === 'setup problem') server.setup.feishuProblems = { feishu: problemOf('feishuCliFailed') }
+    server.settings.sources[botId] = { kind: 'feishu', enabled: true, config: { name: '健康助手', cli: 'lark-cli' } }
+    server.joiningByBot = { [botId]: { oc_next: '新群' } }
+    at({ page: 'settings', query: { group: 'source' } })
+    await mount()
+    const refresh = () => click(zh.repoFeishuRefreshChats)
+    if (state === 'becomes unavailable') {
+      expect(field<HTMLSelectElement>(zh.repoFeishuSelectBot).value).toBe('feishu')
+      server.setup.feishuProblems = { feishu: problemOf('feishuCliFailed') }
+      await refresh()
+      expect(server.requests.some(request => request.path === 'sources/feishu/labels')).toBe(true)
+    }
+    expect(document.querySelector(`select[aria-label="${zh.repoFeishuSelectBot}"]`)).toBeNull()
+    await refresh()
+    expect(server.requests.find(request => request.path === `sources/${botId}/labels`)).toMatchObject({ method: 'POST' })
+    await type(field<HTMLSelectElement>(zh.repoFeishuBindChat), 'oc_next')
+    await click(zh.repoFeishuBindSubmit)
+    expect(server.settings.sources[botId]!.config.chats).toEqual([{ chatId: 'oc_next', projectSourceId: 'github', listen: 'mentions' }])
+    expect(server.requests.some(request => request.method === 'PUT' && request.path === 'settings/source:feishu')).toBe(false)
+    await click(zh.repoFeishuManageGlobal)
+    expect(document.getElementById(`dt-source-${botId}`)).not.toBeNull()
+  })
+
+it.each(['selected', 'manual'] as const)('keeps a failed %s binding draft in its original repository workspace', async method => {
+  server.settings.sources.gitlab = { kind: 'gitlab', enabled: true, config: { host: 'gitlab.com', repository: 'team/other', cli: 'glab' } }
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount()
+  const chatPicker = () => field<HTMLSelectElement>(zh.repoFeishuBindChat)
+  const selected = method === 'manual' ? '__manual__' : 'oc_other'
+  await type(chatPicker(), selected)
+  if (method === 'manual') await type(field<HTMLInputElement>(zh.repoFeishuChatIdInput), 'oc_manual')
+  await type(field<HTMLSelectElement>(zh.repoFeishuNewListen), 'all')
+  server.revisions['source:feishu'] = 1
+  await click(zh.repoFeishuBindSubmit)
+  expect(document.querySelector('.dt-card [role="alert"]')?.textContent).toBe('Settings changed. Reload before saving.')
+  expect(chatPicker().value).toBe(selected)
+  if (method === 'manual') expect(field<HTMLInputElement>(zh.repoFeishuChatIdInput).value).toBe('oc_manual')
+  await click(find('team/other', '.dt-scope-tab-name'))
+  expect(document.querySelector('.dt-card [role="alert"]')).toBeNull()
+  expect(chatPicker().value).toBe('')
+  expect(field<HTMLSelectElement>(zh.repoFeishuNewListen).value).toBe('mentions')
+  await type(chatPicker(), '__manual__')
+  expect(field<HTMLInputElement>(zh.repoFeishuChatIdInput).value).toBe('')
+})
+
+it('offers only unbound chats, rebindable chats and disabled cross-bot conflicts, with both pickers sized for the row', async () => {
+  const botId = 'feishu-0123456789abcdef01234567'
+  server.settings.sources.feishu!.config.chats = [{ chatId: 'oc_team', projectSourceId: 'github', listen: 'mentions' }]
+  server.settings.sources.gitlab = { kind: 'gitlab', enabled: true, config: { host: 'gitlab.com', repository: 'team/other', cli: 'glab' } }
+  server.settings.sources[botId] = { kind: 'feishu', enabled: true, config: { name: '前端助手', cli: 'lark-cli', chats: [
+    { chatId: 'oc_current', projectSourceId: 'github', listen: 'mentions' }, { chatId: 'oc_other', projectSourceId: 'gitlab', listen: 'all' },
+  ] } }
+  server.joinedByBot = { [botId]: { oc_current: '当前群', oc_free: '未绑定群' } }
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount()
+  const botPicker = field<HTMLSelectElement>(zh.repoFeishuSelectBot)
+  await type(botPicker, botId)
+  const chatPicker = field<HTMLSelectElement>(zh.repoFeishuBindChat)
+  const option = (id: string) => [...chatPicker.options].find(item => item.value === id)
+  expect(option('oc_current')).toBeUndefined()
+  expect(option('oc_free')).toMatchObject({ textContent: '未绑定群', disabled: false })
+  expect(option('oc_other')).toMatchObject({ textContent: '另一个群（当前绑定：team/other）', disabled: false })
+  expect(option('oc_team')).toMatchObject({ textContent: '团队群（Widgets Bot 已将此群绑定到当前仓库，无法重复绑定）', disabled: true })
+  expect(all('.dt-repo-bind-row > .dt-select:not(.dt-inline-select)')).toEqual([botPicker, chatPicker])
+  expect(field<HTMLSelectElement>(zh.repoFeishuNewListen).matches('.dt-repo-bind-row > .dt-inline-select')).toBe(true)
+  await type(chatPicker, '__manual__')
+  await type(field<HTMLInputElement>(zh.repoFeishuChatIdInput), 'oc_team')
+  await click(zh.repoFeishuBindSubmit)
+  expect(document.querySelector('.dt-card [role="alert"]')?.textContent).toContain('Widgets Bot')
+  expect(server.requests.some(request => request.method === 'PUT')).toBe(false)
+  await type(chatPicker, 'oc_other')
+  await click(zh.repoFeishuBindSubmit)
+  expect(server.settings.sources[botId]!.config.chats).toContainEqual({ chatId: 'oc_other', projectSourceId: 'github', listen: 'mentions' })
+})
+
+it('offers the bot setup action only when there is an installed bot to configure', async () => {
+  server.settings.sources.feishu!.enabled = false
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount()
+  expect(text()).toContain(zh.repoFeishuNeedBot)
+  await click(zh.repoFeishuSetupBot)
+  expect(document.getElementById('dt-source-feishu')).not.toBeNull()
+  delete server.settings.sources.feishu
+  await remount()
+  expect(text()).toContain(zh.repoFeishuNeedBot)
+  expect(text()).not.toContain(zh.repoFeishuSetupBot)
+  expect(text()).not.toContain(zh.repoFeishuManageGlobal)
+})
+
+it('groups linked repositories by bot and localizes multi-bot warnings even before bot identity is ready', async () => {
+  const botId = 'feishu-0123456789abcdef01234567'
+  server.settings.sources.feishu!.config.chats = ['oc_team', 'oc_other', 'oc_third']
+    .map(chatId => ({ chatId, projectSourceId: 'github', listen: 'mentions' }))
+  server.settings.sources.gitlab = { kind: 'gitlab', enabled: true, config: { host: 'gitlab.com', repository: 'team/other', cli: 'glab' } }
+  server.settings.sources[botId] = { kind: 'feishu', enabled: true, config: { name: 'Pending Bot', cli: 'lark-cli',
+    directMessages: true, directProjectSourceId: 'github' } }
+  const emptyRepoId = projectSourceId('github', 'github.com', 'acme/empty')
+  server.settings.sources[emptyRepoId] = { kind: 'github', enabled: true, config: { repository: 'acme/empty', cli: 'gh' } }
+  server.settings.sources.feishu!.config.directProjectSourceId = 'gitlab'
+  server.setup.feishuProblems = { [botId]: problemOf('feishuCliFailed') }
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount(en)
+  const scopeTab = (name: string) => find(name, '.dt-scope-tab-name').closest('[role="tab"]')!
+  const tags = (name: string) => [...scopeTab(name).querySelectorAll('.dt-tag')].map(tag => tag.textContent)
+  expect(tags('acme/widgets')).toEqual(['GitHub', '3 chats', en.feishuDirectChat])
+  expect(tags('team/other')).toEqual(['GitLab', en.feishuDirectChat])
+  expect(tags('acme/empty')).toEqual(['GitHub'])
+  expect(tags('Widgets Bot')).toEqual(['3 chats', en.feishuBot])
+  expect(tags('Pending Bot')).toEqual([en.feishuBot])
+  const warnings = all('.dt-section').filter(section => section.querySelector('.dt-section-name')?.textContent === en.feishuProjectBindingsTitle)
+  expect(warnings).toHaveLength(1)
+  const warningRows = [...warnings[0]!.querySelectorAll('.dt-row')]
+  expect(warningRows).toHaveLength(4)
+  expect(warningRows[0]?.querySelector('.dt-lv-value')?.textContent).toBe('Widgets Bot')
+  expect(warningRows.at(-1)?.querySelector('.dt-row-title')?.textContent).toBe(en.feishuDirectChat)
+  expect(warningRows.at(-1)?.querySelector('.dt-row-title .dt-mono')).toBeNull()
+  expect(warningRows.at(-1)?.querySelector('.dt-lv-value')?.textContent).toBe('Pending Bot')
+  expect(all('.dt-card .dt-list .dt-row-meta .dt-inline-btn').map(button => button.textContent)).toEqual(Array(3).fill('Widgets Bot'))
+  await click(find('Pending Bot', '.dt-card .dt-section .dt-actions button'))
+  const info = () => find(en.feishuLinkedRepos, '.dt-card .dt-actions .dt-hint').closest('.dt-card')!
+  expect(info().querySelector('.dt-row-meta')).toBeNull()
+  expect(info().querySelector('button')?.textContent).toBe(`acme/widgets${en.feishuDirectChat}`)
+  expect(document.querySelector('.dt-scope-banner .dt-tag')?.textContent).toBe(en.feishuBot)
+  await click(info().querySelector('button')!)
+  expect(scopeTab('acme/widgets').getAttribute('aria-selected')).toBe('true')
+  await click(scopeTab('Widgets Bot') as HTMLElement)
+  expect([...info().querySelectorAll('button')].map(button => button.textContent)).toEqual(['acme/widgets3 chats', `team/other${en.feishuDirectChat}`])
+  expect([...info().querySelectorAll('.dt-row-meta .dt-lv-label')].map(label => label.textContent)).toEqual([en.feishuAppId, en.feishuOpenId])
 })

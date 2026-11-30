@@ -9,27 +9,33 @@
   "provider": "gitlab",
   "enabled": true,
   "config": {
-    "host": "gitlab.internal.example",
-    "repository": "team/service-a",
-    "cli": "/usr/local/bin/glab",
-    "configDir": "/srv/superagent/auth/service-a",
-    "environment": { "SSL_CERT_FILE": "/etc/ssl/certs/internal-ca.pem" }
+    "host": "deploy.example.com",
+    "repository": "owner/repo",
+    "cli": "/usr/bin/glab",
+    "configDir": "/srv/superagent/auth/project-a",
+    "environment": { "SSL_CERT_FILE": "/srv/superagent/certs/ca.pem" }
   }
 }
 ```
 
-在宿主安装 `glab 1.50.0` 或更新版本，并在启动服务前建立 VPN。Runtime、Worker 与 `glab` 继承宿主路由；本项目不安装、配置或轮换 VPN。每个 ProjectSource 使用独立的 `GLAB_CONFIG_DIR`，在该目录登录并确认身份：
+在宿主安装 `glab 1.50.0` 或更新版本，并在启动服务前建立所需网络连接。Runtime、Worker 与 `glab` 继承宿主路由；本项目不安装、配置或轮换 VPN。每个 ProjectSource 使用独立的 `GLAB_CONFIG_DIR`，在该目录登录并确认身份：
 
 ```sh
 mkdir -p /srv/superagent/auth/service-a
-GLAB_CONFIG_DIR=/srv/superagent/auth/service-a glab auth login --hostname gitlab.internal.example
-GLAB_CONFIG_DIR=/srv/superagent/auth/service-a glab auth status --hostname gitlab.internal.example
-GLAB_CONFIG_DIR=/srv/superagent/auth/service-a glab api user --hostname gitlab.internal.example
+GLAB_CONFIG_DIR=/srv/superagent/auth/project-a glab auth login --hostname deploy.example.com
+GLAB_CONFIG_DIR=/srv/superagent/auth/project-a glab auth status --hostname deploy.example.com
+GLAB_CONFIG_DIR=/srv/superagent/auth/project-a glab api user --hostname deploy.example.com
 ```
 
 不要让不同项目共用配置目录；这样可以分别使用不同账号，也不会把 Token 保存到运行时设置或数据库。自签 CA 可通过 `SSL_CERT_FILE`、`SSL_CERT_DIR` 或 `NODE_EXTRA_CA_CERTS` 配置，代理可通过 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 与相应的 `NO_PROXY` 变量配置；代理 URL 中不能包含用户名或密码。GitLab 的 TLS 校验必须保持开启。Setup 会拒绝 `glab` 配置中的 `skip_tls_verify`，不要设置 TLS 绕过变量；先修复宿主证书信任或网络路由。
 
 创建后，使用返回的项目 ID 在 Policy 中配置允许的账号与接收规则；权限不跨项目继承。Worker 自动绑定所属项目的 CLI、Git 配置和执行变量，其他项目故障不会阻止健康项目轮询。旧 `sources.github` 配置仍可直接运行；统一命名空间的停机预览、备份和迁移步骤见文档 `009-multi-project-migration.md`。
+
+### 多飞书机器人
+
+在「设置 › 仓库与关联」中添加机器人，填写 `lark-cli` 路径，可为每个实例配置独立备注名、`configDir` 和 `dataDir`。后两项分别映射到官方 CLI 的 `LARKSUITE_CLI_CONFIG_DIR` 与 `LARKSUITE_CLI_DATA_DIR`，目录中由宿主 CLI 保存各自的登录身份。管理面板不接收或持久化应用密钥。
+
+每个机器人有独立的群列表、私聊目标和触发策略。仓库工作区按机器人汇总群绑定，允许同一仓库关联多个机器人和群；同一机器人下的群只归属一个仓库，跨机器人将同一群重复绑定到同一仓库会被服务端拒绝。私聊可为每个机器人单独指定 `directProjectSourceId`。机器人身份检查失败会标记在对应实例，不影响其他就绪实例。
 
 
 本指南介绍如何安装、配置和运维 dsh-superagent，涵盖账号、启动检查、升级和故障排除，并以[001 领域模型](001-domain.md)至[005 管理面板](005-panel.md)为基础。
@@ -213,7 +219,7 @@ scripts/dsh-superagent status
 
 轮询或开始工作前，Setup 必须成功。Overview 会列出缺少的条件并链接到相应设置。设置更改后会重新运行 Setup。如果你在应用之外修复了问题（例如 CLI 认证），请选择 **Check again**。
 
-1. **Sources。** 设置 GitHub 仓库（`owner/name`）和 Agent CLI，例如 `/home/me/.local/bin/gh-agent`。请求通常通过 Agent 账号的通知到达。提及该账号的新 Issue 或评论会在下一次轮询时收到；编辑已有 Issue 正文并添加提及不会触发通知，请改为发布新评论。若使用飞书，请设置机器人 CLI、聊天，以及每个聊天的接收模式（接收全部或仅接收提及）和是否接收私信。
+1. **Sources。** 设置 GitHub 仓库（`owner/repo`）和 Agent CLI，例如 `/usr/bin/gh-agent`。请求通常通过 Agent 账号的通知到达。提及该账号的新 Issue 或评论会在下一次轮询时收到；编辑已有 Issue 正文并添加提及不会触发通知，请改为发布新评论。若使用飞书，请设置每个机器人的 CLI、配置目录、群绑定、群接收模式和私聊目标。
 2. **Policy。** 可以编辑或删除两条示例规则。在 **On each Source** 中添加可以发起工作的 GitHub 账号和飞书用户；允许列表中至少要有一人，请求才能成为 Ticket。飞书还可以选择一个聊天作为允许列表的同步来源，在启动时或点击 **Sync now** 时同步。
 3. **Execution。** 配置目录根路径与 prepare 命令。多个项目共用这一命令，必须根据工单环境选择仓库。下面的示例为每个工单创建独立 checkout，并在来源为 PR/MR 时读取对应 head：
 

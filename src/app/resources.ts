@@ -1,6 +1,6 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
+import { UserError, isFeishuSourceId, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { readGithub } from '../sources/github-read.ts'
 import { readGitlab } from '../sources/gitlab-read.ts'
@@ -77,7 +77,7 @@ export interface ResourceHost {
   promptVersion(sessionId: string): PromptVersion
   /** Whether a Session may read `revision` (the revision it currently runs under or any revision it ran under previously). */
   mayRead(sessionId: string, revision: number): boolean
-  feishuPageSize(): number
+  feishuPageSize(source?: string): number
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
 }
 export interface MainResourceHost extends ResourceHost {
@@ -91,7 +91,7 @@ interface Read {
 /** Old single-project history remains readable only while the same sole group is still an implicit legacy binding. */
 function legacyFeishuHistoryAllowed(read: Read, trigger: Trigger): boolean {
   if (trigger.meta.projectBindingLegacy !== true) return false
-  const config = read.host.store.settings().sources.feishu?.config
+  const config = read.host.store.settings().sources[trigger.source]?.config
   const chats = config?.chats
   if (!Array.isArray(chats) || chats.length !== 1 || !chats[0] || typeof chats[0] !== 'object') return false
   const chat = chats[0] as Record<string, unknown>
@@ -335,10 +335,10 @@ const ROUTES: readonly Route[] = [
     const source = trigger(read.host, request.triggerId, read.ticketId)
     const ref = feishuRef(source)
     if (!ref) throw new Error('A Feishu source trigger is required')
-    const commands = read.host.commands.withSignal(read.signal)
+    const commands = read.host.commands.forSource(source.source).withSignal(read.signal)
     const legacyHistory = legacyFeishuHistoryAllowed(read, source)
     return sourcePage(read, 'feishu', async () => {
-      const result = await feishuRead(commands, ref, read.resource, read.host.feishuPageSize(), legacyHistory)
+      const result = await feishuRead(commands, ref, read.resource, read.host.feishuPageSize(source.source), legacyHistory)
       if (result.status !== 'project_scoped_history_unavailable' || !read.host.projectId) return result
       const { store } = read.host
       const domainThread = source.threads[0]
@@ -346,7 +346,7 @@ const ROUTES: readonly Route[] = [
       const thread = threadKey(domainThread)
       const related = (messageId: unknown) => {
         if (typeof messageId !== 'string') return undefined
-        const item = store.triggers.get(feishuTriggerId(messageId))
+        const item = store.triggers.get(feishuTriggerId(messageId, source.source))
         return item?.meta.chatId === ref.chatId && item.threads.some(value => threadKey(value) === thread) && ownsTrigger(read, item) ? item : undefined
       }
       const message = (item: Trigger) => ({ id: String(item.meta.messageId), from: item.actor.id, at: item.at, text: item.text,
@@ -358,7 +358,7 @@ const ROUTES: readonly Route[] = [
       if (request.section !== 'thread') return result
       const offset = Number(request.cursor ?? 0)
       if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid project thread cursor')
-      const page = filteredList({ ...read, offset, limit: read.host.feishuPageSize() },
+      const page = filteredList({ ...read, offset, limit: read.host.feishuPageSize(source.source) },
         (from, count) => store.read.threadPage(thread, from, count), item => item.meta.chatId === ref.chatId && ownsTrigger(read, item))
       return { status: 'available', messages: page.items.map(message), next_resource: page.next_offset === null ? null
         : `feishu/${ref.triggerId}/thread/${page.next_offset}` }
@@ -382,8 +382,8 @@ const ROUTES: readonly Route[] = [
     const visible = triggerDisposition(read, found, ticket)
     // Omit card preview and self-reference because this resource returns the full text.
     const { preview: _preview, chars: _chars, read: _read, ...card } = triggerCard(found, visible)
-    const parent = found.source === 'feishu' && typeof found.meta.parentId === 'string' ? found.meta.parentId : undefined
-    const repliedTo = shown(parent ? host.store.triggers.get(feishuTriggerId(parent)) : undefined)
+    const parent = isFeishuSourceId(found.source) && typeof found.meta.parentId === 'string' ? found.meta.parentId : undefined
+    const repliedTo = shown(parent ? host.store.triggers.get(feishuTriggerId(parent, found.source)) : undefined)
     const neighbours = host.store.read.neighbours(threadKey(found.threads[0]!), found.at, found.id)
     const around = { before: shown(neighbours.before), after: shown(neighbours.after) }
     const legacyHistory = ref ? legacyFeishuHistoryAllowed(read, found) : false

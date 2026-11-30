@@ -79,6 +79,21 @@ it('passes project creation through the validated management service', async () 
   expect(calls).toHaveLength(1)
 })
 
+it('creates a Feishu bot through the management service', async () => {
+  const calls: unknown[] = []
+  const call = serve({ settings: { createFeishuBot: async (...args: unknown[]) => {
+    calls.push(args)
+    return { id: 'feishu-aaaaaaaaaaaaaaaaaaaaaaaa', revision: 3, restarting: true,
+      bot: { appId: 'cli_a', brand: 'lark', botId: 'ou_a', name: 'First' } }
+  } } })
+  expect(await call('POST', 'feishu-bots', { config: { cli: '/opt/lark-cli', configDir: '/config/a' } }))
+    .toEqual({ status: 200, body: { id: 'feishu-aaaaaaaaaaaaaaaaaaaaaaaa', revision: 3, restarting: true,
+      bot: { appId: 'cli_a', brand: 'lark', botId: 'ou_a', name: 'First' } } })
+  expect(calls).toEqual([[{ cli: '/opt/lark-cli', configDir: '/config/a' }, true]])
+  expect(await call('POST', 'feishu-bots', { config: {}, enabled: 'yes' })).toMatchObject({ status: 400 })
+  expect(calls).toHaveLength(1)
+})
+
 type Handler = (req: unknown, res: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
 /** Mount management HTTP routes on a fake web server and return a request helper that includes default panel headers. */

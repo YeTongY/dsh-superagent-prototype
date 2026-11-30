@@ -47,6 +47,7 @@ import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { bindFeishuProject as bindFeishuProjectTrigger, feishuSettings } from '../sources/feishu.ts'
+import { isFeishuSourceId } from '../core/index.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { projectOrchestratorSessionId, projectOrchestratorTitle, Sessions } from './sessions.ts'
 import { Settings } from './settings.ts'
@@ -182,7 +183,7 @@ export class Runtime extends Service implements SourceHost {
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
-      const feishu = () => setup.configured() && !!setup.deployment.feishu
+      const feishu = () => setup.configured() && Object.keys(setup.deployment.feishuBots ?? (setup.deployment.feishu ? { feishu: setup.deployment.feishu } : {})).length > 0
       const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu,
         () => Object.entries(store.settings().sources).some(([id, source]) => (source.kind ?? id) === 'gitlab' && source.enabled))
       const masterId = this.masterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
@@ -192,7 +193,8 @@ export class Runtime extends Service implements SourceHost {
       const effects = this.effects = new Effects(store, board)
       const sources = this.sources = new SourceRegistry(() => store.settings(), board, kind => {
         // Sync source member lists once startup completes when a source plugin loads dynamically.
-        if (kind.policy?.sync) void this.ready?.then(() => this.settings.syncable().includes(kind.kind) ? this.settings.sync(kind.kind) : undefined)
+        if (kind.policy?.sync) void this.ready?.then(() => Promise.all(this.settings.syncable()
+          .filter(id => this.sources.kind(id)?.kind === kind.kind).map(id => this.settings.sync(id))))
           .catch(() => { /* sync() records its failure in health. */ })
         return () => {}
       })
@@ -228,7 +230,7 @@ export class Runtime extends Service implements SourceHost {
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
-        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
+        feishuPageSize: (id = 'feishu') => feishuSettings(sources, id).readPageSize, sourceLink: link }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId, stateDir: machine.stateDir,
         projectIds, projectSources, projectIdForSession, projectForTrigger: projectForTriggerId, projectForTicket: projectForTicketId,
         projectForThread: projectForThreadKey, projectForReporter: runId => this.reporterRuns?.get(runId)?.project_source_id,
@@ -403,9 +405,10 @@ export class Runtime extends Service implements SourceHost {
   get setupProblem(): SetupProblem | undefined { return this.setup.problem }
   /** Why the Feishu bot is unavailable even though the Feishu Source configures a CLI. */
   get feishuProblem(): SetupProblem | undefined { return this.setup.feishuProblem }
+  get feishuProblems(): Record<string, SetupProblem> { return this.setup.feishuProblems }
   links(): LinkTarget {
     const resolved = this.setup.configured() ? this.setup.deployment : undefined
-    const links = resolved ? { repository: resolved.repository, ...(resolved.feishu ? { feishu: resolved.feishu } : {}) } : {}
+    const links = resolved ? { repository: resolved.repository, ...(resolved.feishu ? { feishu: resolved.feishu } : {}), feishuBots: resolved.feishuBots } : {}
     return channel => this.sources.link(channel, links)
   }
   ticketEnvironment(ticket: Ticket): Variable[] {
@@ -417,10 +420,10 @@ export class Runtime extends Service implements SourceHost {
   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(this.bindProjectIdentity(trigger)) }
   /** Revalidates project attribution at Runtime ingress so every Feishu receive/replay path uses the same trusted binding. */
   private bindProjectIdentity(trigger: Trigger): Trigger {
-    if (trigger.source !== 'feishu' || !this.setup.configured()) return trigger
-    const config = feishuSettings(this.sources)
+    if (!isFeishuSourceId(trigger.source) || !this.setup.configured()) return trigger
+    const config = feishuSettings(this.sources, trigger.source)
     return bindFeishuProjectTrigger(trigger, this.setup.deployment, config,
-      this.context({ kind: 'feishu', id: 'feishu', health: [] }))
+      this.context({ kind: 'feishu', id: trigger.source, health: [] }))
   }
   private reporterThreadContext(trigger: Trigger): TriggerContext | undefined {
     if (!this.reporter || trigger.channel?.source !== 'local-reporter') return undefined
@@ -663,7 +666,7 @@ export class Runtime extends Service implements SourceHost {
       ...this.reporter && this.reporterToken ? { reporter: { client: this.reporter, token: this.reporterToken } } : {},
       get reporterRuns() { return runtime.reporterRuns },
       get deployment() { return setup.deployment },
-      get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
+      get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, get feishuProblems() { return setup.feishuProblems },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
       checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
   }

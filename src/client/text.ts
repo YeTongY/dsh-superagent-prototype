@@ -23,12 +23,15 @@ export function sourceLabel(
   t: T,
   source: string | undefined,
   projects?: readonly { project_source_id: string; repository: string; host?: string }[],
+  feishuBots?: Record<string, { name?: string }>,
 ): string {
   if (!source) return ''
   const project = projects?.find(item => item.project_source_id === source)
   if (project) return project.repository
   if (source.startsWith('github-')) return valueLabel(t, 'source', 'github')
   if (source.startsWith('gitlab-')) return valueLabel(t, 'source', 'gitlab')
+  if (source === 'feishu' && feishuBots?.feishu?.name && Object.keys(feishuBots).length > 1) return feishuBots.feishu.name
+  if (/^feishu-[a-f0-9]{24}$/.test(source)) return feishuBots?.[source]?.name || valueLabel(t, 'source', 'feishu')
   return valueLabel(t, 'source', source)
 }
 /** Format one or more structured or raw reasons in the active UI language, truncating multi-line host errors to their first line. */

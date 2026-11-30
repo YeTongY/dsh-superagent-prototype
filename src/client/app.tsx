@@ -74,7 +74,7 @@ function SearchResults({ result, query, onClose }: { result: SearchView; query: 
   const go = (route: Route) => () => { onClose(); navigate(route) }
   return <div className="dt-search-results" role="region" aria-label={t('searchLabel')}>
     <div className="dt-search-head">
-      <span className="dt-hint">{empty ? t(setup?.accounts?.feishu ? 'searchNone' : 'searchNoneGithub')
+      <span className="dt-hint">{empty ? t(setup?.accounts?.feishu || Object.keys(setup?.accounts?.feishuBots ?? {}).length > 0 ? 'searchNone' : 'searchNoneGithub')
         : t(result.items.length >= 20 ? 'searchFoundCapped' : 'searchFound', counts)}</span>
       <Button variant="ghost" size="sm" icon={<Icon name="close" size={14} />} aria-label={t('close')} onClick={onClose} />
     </div>
@@ -91,7 +91,7 @@ function SearchResults({ result, query, onClose }: { result: SearchView; query: 
       {result.items.map(item => <Result key={item.id} name={<Highlight text={readableMarkers(t, item.preview) || t('empty')}
         query={query} />}
         open={item.filtered === undefined ? go({ page: 'trigger', id: item.threads[0]!, query: { trigger: item.id } }) : undefined}>
-        <span>{sourceLabel(t, item.source, state?.project_orchestrators)}</span><span>{actorName(t, item.actor)}</span><When at={item.at} />
+        <span>{sourceLabel(t, item.source, state?.project_orchestrators, setup?.accounts?.feishuBots)}</span><span>{actorName(t, item.actor)}</span><When at={item.at} />
         {item.threadTitle && <span className="dt-ellipsis">{t('inThread', { thread: readableMarkers(t, item.threadTitle) })}</span>}
         {item.filtered !== undefined && <span>{t('searchFiltered', { reason: reasonLabel(t, item.filtered) })}</span>}
       </Result>)}

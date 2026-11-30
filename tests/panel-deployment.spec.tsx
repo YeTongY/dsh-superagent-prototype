@@ -4,7 +4,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { PluginConfig } from '../src/client/deployment.tsx'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { zh } from '../src/client/locales.ts'
+import { en, zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field, at, translator } from './fixtures/panel.tsx'
 import { server, problemOf, fakeForm } from './fixtures/panel-server.ts'
 
@@ -90,6 +90,41 @@ it('renders the Deployment page with the derived accounts in the Plugin Manager,
   server.down = true
   await render('page')
   expect(text()).toContain(zh.hostNotRunning)
+})
+
+it('lists every resolved Feishu bot and per-bot setup failures in Deployment accounts', async () => {
+  const botId = 'feishu-0123456789abcdef01234567'
+  const failedBotId = 'feishu-aaaaaaaaaaaaaaaaaaaaaaaa'
+  const problem = problemOf('feishuCliFailed')
+  server.setup = { ...server.setup, feishuProblem: problem, feishuProblems: { [failedBotId]: problem },
+    accounts: { ...server.setup.accounts!, feishuBots: { ...server.setup.accounts!.feishuBots,
+      [botId]: { appId: 'front_app', brand: 'feishu', botId: 'ou_front', name: 'Frontend Bot' } } } }
+  const { form } = fakeForm()
+  const container = document.createElement('div')
+  document.body.append(container)
+  let root = createRoot(container)
+  onTestFinished(() => { act(() => { root.unmount() }); container.remove() })
+  const render = async () => {
+    act(() => { root.unmount() })
+    root = createRoot(container)
+    await act(async () => { root.render(<PluginConfig t={translator(en)} view="page" form={{ state: form.getSnapshot(), mutate: form.mutate }} />) })
+    await settle()
+  }
+  const accountRow = (label: string) => all('.dt-kv dt').find(item => item.textContent === label)?.nextElementSibling?.textContent
+  await render()
+  expect(accountRow(en.deploymentFeishu)).toBe('Widgets Bot · Frontend Bot')
+  expect(accountRow(en.deploymentFeishuProblemLabel)).toBe(`${failedBotId}: ${en['setup.feishuCliFailed']}`)
+  const bots = server.setup.accounts!.feishuBots
+  bots[botId]!.name = 'Widgets Bot'
+  await render()
+  expect(accountRow(en.deploymentFeishu)).toBe('Widgets Bot (cli_bot) · Widgets Bot (front_app)')
+  bots[botId]!.name = ''
+  await render()
+  expect(accountRow(en.deploymentFeishu)).toBe('Widgets Bot · ou_front')
+  server.setup.accounts = { ...server.setup.accounts!, feishu: null, feishuBots: {} }
+  await render()
+  expect(accountRow(en.deploymentFeishu)).toBe(en.deploymentFeishuNone)
+  expect(all('.dt-kv dd').filter(item => item.textContent?.includes(en['setup.feishuCliFailed']))).toHaveLength(1)
 })
 
 it('tells a dsh-superagent that is starting from a browser that cannot write on the Deployment page', async () => {

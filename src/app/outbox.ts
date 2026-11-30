@@ -1,5 +1,6 @@
 /** Reliable outbound message delivery backed by persistent receipts and retried reply effects. */
 import type { OutboundMessage, Outbox as OutboxPort, ReplyStatus } from '../core/index.ts'
+import { isFeishuSourceId } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import { checkedImText } from '../infra/text.ts'
 import { feishuProjectForChat, feishuSettings, feishuTriggerId } from '../sources/feishu.ts'
@@ -30,7 +31,7 @@ export class Outbox implements OutboxPort {
   /** Record a message receipt and enqueue its delivery effect atomically; duplicate message IDs are ignored. */
   send(message: OutboundMessage): void {
     // Validate IM reply length here; acknowledgements are already validated when decided.
-    if (message.kind === 'reply' && message.channel.source === 'feishu') checkedImText(message.text)
+    if (message.kind === 'reply' && isFeishuSourceId(message.channel.source)) checkedImText(message.text)
     const { store, effects } = this.host
     store.atomic(() => { if (store.receipts.add(message)) effects.enqueue('reply', message.id, {}) })
   }
@@ -46,10 +47,11 @@ export class Outbox implements OutboxPort {
     const deployment = commands.deployment
     if (!deployment.projects) return true
     const { chatId, messageId, direct } = receipt.channel.address
-    const binding = feishuProjectForChat(deployment, feishuSettings(sources).chats, chatId ?? '', direct === 'true')
+    const config = feishuSettings(sources, receipt.channel.source)
+    const binding = feishuProjectForChat(deployment, config, chatId ?? '', direct === 'true')
     if (binding.error === 'project_not_ready') throw new Later('The Feishu channel project has not completed setup')
     if (binding.error || !binding.projectSourceId) return false
-    const trigger = messageId ? store.triggers.get(feishuTriggerId(messageId)) : undefined
+    const trigger = messageId ? store.triggers.get(feishuTriggerId(messageId, receipt.channel.source)) : undefined
     if (typeof trigger?.meta.projectBindingError === 'string') return false
     const triggerOwner = triggerProjectId(deployment, trigger, store)
     const ticketOwner = receipt.ticketId ? ticketProjectId({ deployment, store }, store.tickets.get(receipt.ticketId)) : undefined
@@ -69,7 +71,7 @@ export class Outbox implements OutboxPort {
     // Hold later messages for the same ticket and conversation behind an earlier pending message until it exceeds the failure threshold.
     if (store.receipts.behind(id, FAILURES_BEFORE_ERROR)) throw new Later('An earlier message of this ticket to this conversation waits')
     if (!sources.channelAllowed(receipt.channel)) { store.receipts.settle(receipt, 'channelIgnored'); return }
-    if (receipt.channel.source === 'feishu' && !this.feishuChannelAllowed(receipt)) {
+    if (isFeishuSourceId(receipt.channel.source) && !this.feishuChannelAllowed(receipt)) {
       store.receipts.settle(receipt, 'projectBindingChanged'); return
     }
     // A permanently unreachable target (such as a recalled message or deleted Issue) settles as `channelGone` so its receipt prevents retries.

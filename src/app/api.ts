@@ -43,6 +43,7 @@ export interface Api {
   'GET search': { query: { q: string }; response: SearchView }
   'GET sources': { response: SourceStatusView[] }
   'POST projects': { body: { provider: 'github' | 'gitlab'; config: Record<string, unknown>; enabled?: boolean }; response: { id: string; revision: number; restarting: boolean } }
+  'POST feishu-bots': { body: { config: Record<string, unknown>; enabled?: boolean }; response: { id: string; revision: number; restarting: boolean; bot: { appId: string; brand: 'feishu' | 'lark'; botId: string; name: string } } }
   'GET settings': { response: SettingsView }
   'POST sources/:id/labels': { response: { added: string[] } }
   'GET threads': { query?: Paged & { filter?: ThreadFilter }; response: ThreadListView }

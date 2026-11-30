@@ -1,12 +1,15 @@
 /** Normalizes Feishu live events, chat history items, and topic replies into domain Triggers. */
 import { z } from 'zod'
-import { key, type ChannelRef, type Trigger } from '../core/index.ts'
+import { createHash } from 'node:crypto'
+import { isFeishuSourceId, key, type ChannelRef, type Trigger } from '../core/index.ts'
 import type { FeishuMessage, FeishuRef } from './feishu-read.ts'
 
 export const SOURCE = 'feishu'
+/** Stable Source ID for a bot app identity, normalized to avoid case- or whitespace-only duplicates. */
+export const feishuSourceId = (appId: string): string => `feishu-${createHash('sha256').update(appId.trim().toLowerCase()).digest('hex').slice(0, 24)}`
 /** Constructs a Feishu reply channel address; records `direct` explicitly because both group and direct chat IDs start with `oc_`. */
-export const feishuChannel = (chatId: string, messageId: string, direct = false): ChannelRef =>
-  ({ source: SOURCE, thread: `feishu:${chatId}`, address: { chatId, messageId, ...direct ? { direct: 'true' } : {} } })
+export const feishuChannel = (chatId: string, messageId: string, direct = false, source = SOURCE): ChannelRef =>
+  ({ source, thread: `${source}:${chatId}`, address: { chatId, messageId, ...direct ? { direct: 'true' } : {} } })
 /** A message as the live event consumer prints it; the history and topic-page paths normalize what they read into this shape. */
 const EventSchema = z.object({ message_id: z.string(), chat_id: z.string(), chat_type: z.enum(['p2p', 'group']),
   sender_id: z.string(), sender_type: z.enum(['user', 'bot']), content: z.string(), create_time: z.string(),
@@ -15,7 +18,7 @@ const EventSchema = z.object({ message_id: z.string(), chat_id: z.string(), chat
 export type FeishuEvent = z.infer<typeof EventSchema>
 export const feishuThreadId = (chatId: string, rootId: string | undefined, messageId: string): string => `${chatId}:${rootId ?? messageId}`
 /** Deterministic trigger ID for a Feishu message; every read path for this message produces the same ID. */
-export const feishuTriggerId = (messageId: string): string => key('feishu', messageId)
+export const feishuTriggerId = (messageId: string, source = SOURCE): string => source === SOURCE ? key('feishu', messageId) : `${source}/${key('feishu', messageId)}`
 export const withMentionNames = (text: string, mentions: { key?: string | undefined; name?: string | undefined }[]): string =>
   mentions.reduce((result, mention) => mention.key && mention.name ? result.replaceAll(mention.key, `@${mention.name}`) : result, text)
 /**
@@ -28,27 +31,27 @@ export function feishuTime(value: string): string {
   return new Date(time).toISOString()
 }
 /** Converts a normalized Feishu event into a Trigger, returning undefined for messages sent by the bot itself. */
-export function feishuTrigger(input: unknown, botId: string, botAppId: string): Trigger | undefined {
+export function feishuTrigger(input: unknown, botId: string, botAppId: string, source = SOURCE): Trigger | undefined {
   const event = EventSchema.parse(input)
   if (event.sender_id === botId || event.sender_id === botAppId) return
   const direct = event.chat_type === 'p2p'
   const human = event.sender_type === 'user'
   const mentioned = event.mentions.some(mention => mention.id === botId || mention.id === botAppId)
   const thread = feishuThreadId(event.chat_id, event.root_id, event.message_id)
-  return { id: feishuTriggerId(event.message_id), source: SOURCE, threads: [{ source: SOURCE, id: thread }],
-    actor: { source: SOURCE, id: event.sender_id }, human,
+  return { id: feishuTriggerId(event.message_id, source), source, threads: [{ source, id: thread }],
+    actor: { source, id: event.sender_id }, human,
     ...(human ? { humanWorkflow: 'orchestrator' as const } : {}),
     ...(direct ? { addressed: 'direct' as const } : mentioned ? { addressed: 'mention' as const } : {}),
     at: feishuTime(event.create_time), text: withMentionNames(event.content, event.mentions),
-    channel: feishuChannel(event.chat_id, event.message_id, direct), ...(event.message_app_link ? { url: event.message_app_link } : {}),
+    channel: feishuChannel(event.chat_id, event.message_id, direct, source), ...(event.message_app_link ? { url: event.message_app_link } : {}),
     meta: { chatId: event.chat_id, messageId: event.message_id, direct, mentioned, ...(event.root_id ? { rootId: event.root_id } : {}),
       ...(event.parent_id ? { parentId: event.parent_id } : {}), ...(event.thread_id ? { threadId: event.thread_id } : {}) } }
 }
 export const feishuParent = (trigger: Trigger): string | undefined =>
-  trigger.source === SOURCE && typeof trigger.meta.parentId === 'string' ? feishuTriggerId(trigger.meta.parentId) : undefined
+  isFeishuSourceId(trigger.source) && typeof trigger.meta.parentId === 'string' ? feishuTriggerId(trigger.meta.parentId, trigger.source) : undefined
 export function feishuRef(trigger: Trigger): FeishuRef | undefined {
   const meta = trigger.meta as { chatId?: string; messageId?: string }
-  if (trigger.source !== SOURCE || !meta.chatId || !meta.messageId) return undefined
+  if (!isFeishuSourceId(trigger.source) || !meta.chatId || !meta.messageId) return undefined
   return { triggerId: trigger.id, chatId: meta.chatId, messageId: meta.messageId, at: trigger.at,
     ...(typeof trigger.meta.projectSourceId === 'string' ? { projectSourceId: trigger.meta.projectSourceId } : {}),
     ...(typeof trigger.meta.projectBindingError === 'string' ? { projectBindingError: trigger.meta.projectBindingError } : {}),

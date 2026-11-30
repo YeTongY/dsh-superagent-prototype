@@ -17,9 +17,18 @@ import { bindFeishuProject, type FeishuConfig } from './feishu.ts'
 
 export const runFeishu = (ctx: SourceContext, signal: AbortSignal): Promise<unknown> =>
   Promise.allSettled([watch, backfillLoop, chatNamesLoop].map(loop => loop(ctx, signal)))
-const enabled = (ctx: SourceContext): FeishuConfig | undefined => ctx.config<FeishuConfig>(SOURCE)
+const sourceId = (ctx: SourceContext): string => ctx.sourceId ?? SOURCE
+const stateKey = <T>(ctx: SourceContext, key: string): import('../kv.ts').Key<T> =>
+  (sourceId(ctx) === SOURCE ? key : `feishu:${sourceId(ctx)}:${key}`) as import('../kv.ts').Key<T>
+const chatState = (ctx: SourceContext) => stateKey<Record<string, boolean>>(ctx, KV.feishu.chats)
+const historyState = (ctx: SourceContext, chatId: string) => stateKey<string>(ctx, KV.feishu.history(chatId))
+const topicsState = (ctx: SourceContext, chatId: string) => stateKey<Record<string, string>>(ctx, KV.feishu.topics(chatId))
+const seenState = (ctx: SourceContext, thread: string) => stateKey<string[]>(ctx, KV.feishu.seen(thread))
+const initializedState = (ctx: SourceContext, thread: string) => stateKey<boolean>(ctx, KV.feishu.initialized(thread))
+const enabled = (ctx: SourceContext): FeishuConfig | undefined => ctx.config<FeishuConfig>(sourceId(ctx))
 const bot = (ctx: SourceContext): FeishuBot => {
-  const resolved = ctx.deployment.feishu
+  const resolved = ctx.deployment.feishuBots?.[sourceId(ctx)]
+    ?? (!ctx.deployment.feishuBots && sourceId(ctx) === SOURCE ? ctx.deployment.feishu : undefined)
   if (!resolved) throw new Error('The Feishu Source has no working bot CLI')
   return resolved
 }
@@ -28,19 +37,20 @@ async function receive(ctx: SourceContext, trigger: Trigger, receiptEligible = f
   const bound = config ? bindFeishuProject(trigger, ctx.deployment, config, ctx) : trigger
   await ctx.receive(receiptEligible && bound.human ? { ...bound, receiptEligible: true } : bound)
   if (typeof bound.meta.projectSourceId === 'string' && typeof bound.meta.projectBindingError !== 'string') {
-    for (const ref of bound.threads) if (ref.source === SOURCE) ctx.threads.patch(threadKey(ref), {
+    for (const ref of bound.threads) if (ref.source === sourceId(ctx)) ctx.threads.patch(threadKey(ref), {
       projectSourceId: bound.meta.projectSourceId, chatId: bound.meta.chatId, rootId: bound.meta.rootId,
     })
   }
   const chatId = String(trigger.meta.chatId ?? '')
   if (!chatId) return
-  const name = ctx.state.get(KV.sources.labels(SOURCE))?.[chatId] ?? chatId
+  const name = ctx.state.get(KV.sources.labels(sourceId(ctx)))?.[chatId] ?? chatId
   const chat = trigger.meta.direct === true ? { value: { zh: '私聊', en: 'Direct message' } } : { value: name }
   for (const ref of trigger.threads) ctx.threads.describe(threadKey(ref), { url: chatLink(ctx, chatId), facts: { chat } })
 }
-const chatLink = (ctx: SourceContext, chatId: string): string => feishuChatLink(ctx.deployment.feishu?.brand ?? 'feishu', chatId)
+const chatLink = (ctx: SourceContext, chatId: string): string => feishuChatLink(bot(ctx).brand, chatId)
 function available(ctx: SourceContext): boolean {
-  if (ctx.configured() && ctx.deployment.feishu) return true
+  if (ctx.configured() && (ctx.deployment.feishuBots?.[sourceId(ctx)]
+    || (!ctx.deployment.feishuBots && sourceId(ctx) === SOURCE && ctx.deployment.feishu))) return true
   const waiting = health('paused', ctx.configured() ? 'feishuCliUnset' : 'setupPending')
   ctx.report('feishu', ctx.problem ? { state: 'paused', detail: ctx.problem.detail } : waiting)
   return false
@@ -77,7 +87,8 @@ export const consumerRetry = (previous: number | undefined, ranMs: number): numb
 async function consume(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   const child = spawn(bot(ctx).cli, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot'],
     { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
-      LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
+      LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1', ...(bot(ctx).configDir ? { LARKSUITE_CLI_CONFIG_DIR: bot(ctx).configDir } : {}),
+      ...(bot(ctx).dataDir ? { LARKSUITE_CLI_DATA_DIR: bot(ctx).dataDir } : {}) } })
   const stdout = createInterface({ input: child.stdout }); const stderr = createInterface({ input: child.stderr })
   let chain = Promise.resolve(); let diagnostic = ''; let ready = false; let unhealthy = false
   const reportError = (detail: string) => { unhealthy = true; ctx.report('feishu', { state: 'error', detail }) }
@@ -95,12 +106,12 @@ async function consume(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   stdout.on('line', (line: string) => {
     chain = chain.then(async () => {
       if (line.length > 1_048_576) throw new Error('Feishu event exceeds 1 MiB')
-      const trigger = feishuTrigger(JSON.parse(line), bot(ctx).botId, bot(ctx).appId)
+      const trigger = feishuTrigger(JSON.parse(line), bot(ctx).botId, bot(ctx).appId, sourceId(ctx))
       // Events already read when the Source is disabled are dropped; the consumer stops shortly after.
       if (!trigger || !enabled(ctx)) return
-      const chats = ctx.state.get(KV.feishu.chats) ?? {}
+      const chats = ctx.state.get(chatState(ctx)) ?? {}
       chats[String(trigger.meta.chatId)] = trigger.meta.direct === true
-      ctx.state.set(KV.feishu.chats, chats)
+      ctx.state.set(chatState(ctx), chats)
       await receive(ctx, trigger, true)
     }).catch(error => { reportError(String(error)) })
   })
@@ -119,7 +130,7 @@ export async function refreshChatNames(ctx: SourceContext, signal?: AbortSignal)
   const result = z.looseObject({ chats: z.array(z.looseObject({ chat_id: z.string(), name: z.string().nullish() })).optional() })
     .parse(await commands.lark(['im', '+chat-list', '--page-all', '--page-size', '100']))
   const names = Object.fromEntries((result.chats ?? []).filter(chat => chat.name).map(chat => [chat.chat_id, chat.name!]))
-  ctx.state.set(KV.sources.labels(SOURCE), names)
+  ctx.state.set(KV.sources.labels(sourceId(ctx)), names)
   return names
 }
 /** Rereads the chat list every minute independently of history backfill (whose rounds can take much longer), so newly joined chats appear within a minute. */
@@ -144,7 +155,7 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<vo
       await delay(60_000, undefined, { signal }).catch(() => {})
       continue
     }
-    const seen = ctx.state.get(KV.feishu.chats) ?? {}
+    const seen = ctx.state.get(chatState(ctx)) ?? {}
     const known = Object.entries(seen).filter(([, direct]) => direct && config.directMessages)
     const chats = { ...Object.fromEntries(config.chats.map(chat => [chat.chatId, false])), ...Object.fromEntries(known) }
     const errors: string[] = []
@@ -152,7 +163,7 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<vo
     for (const [chatId, direct] of Object.entries(chats)) {
       if (signal.aborted) break
       const started = new Date().toISOString()
-      const cursorKey = KV.feishu.history(chatId)
+      const cursorKey = historyState(ctx, chatId)
       const since = ctx.state.get(cursorKey)
       if (since === undefined) { ctx.state.set(cursorKey, started); continue }
       try {
@@ -175,7 +186,7 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<vo
 export async function backfillChat(ctx: SourceContext, chatId: string, direct: boolean, since: string, until: string,
   signal: AbortSignal, tally: Tally = { skipped: 0 }): Promise<void> {
   const commands = ctx.commands.withSignal(signal)
-  const topicsKey = KV.feishu.topics(chatId)
+  const topicsKey = topicsState(ctx, chatId)
   const topics = { ...ctx.state.get(topicsKey) }
   const scan = async (kind: 'chat' | 'thread', id: string): Promise<void> => {
     let page: string | undefined
@@ -193,7 +204,7 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
         if (message.deleted) continue
         const at = feishuTime(message.create_time)
         if (message.thread_id && !(Date.parse(topics[message.thread_id] ?? '') >= Date.parse(at))) topics[message.thread_id] = at
-        const trigger = feishuTrigger(historyEvent(message, chatId, direct), bot(ctx).botId, bot(ctx).appId)
+        const trigger = feishuTrigger(historyEvent(message, chatId, direct), bot(ctx).botId, bot(ctx).appId, sourceId(ctx))
         if (trigger) await receive(ctx, trigger, true)
       }
       const stuck = result.has_more && (!result.page_token || pages.has(result.page_token))
@@ -204,7 +215,7 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
   }
   await scan('chat', chatId)
   // A quiet topic is forgotten unless a subscribed Thread that is still polled follows it.
-  const followed = new Set(ctx.threads.subscribed(SOURCE).filter(thread => polled(ctx, thread))
+  const followed = new Set(ctx.threads.subscribed(sourceId(ctx)).filter(thread => polled(ctx, thread))
     .map(thread => String(thread.meta.threadId ?? ctx.triggers.latest(thread.key)?.meta.threadId ?? '')))
   for (const [id, seen] of Object.entries(topics)) {
     if (!followed.has(id) && Date.parse(until) - Date.parse(seen) >= POLL_HORIZON_MS) delete topics[id]
@@ -225,7 +236,7 @@ export function threadRef(ctx: SourceContext, thread: Thread): FeishuRef | undef
 }
 /** Polls subscribed Feishu threads within the polling horizon so replies missed by the live stream become triggers. */
 export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, tally?: Tally): Promise<void> {
-  await pollEach(ctx, SOURCE, () => !!signal?.aborted, thread => pollThread(ctx, thread, signal, tally))
+  await pollEach(ctx, sourceId(ctx), () => !!signal?.aborted, thread => pollThread(ctx, thread, signal, tally))
 }
 async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSignal, tally?: Tally): Promise<void> {
   const ref = threadRef(ctx, thread)
@@ -235,9 +246,9 @@ async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSign
   if (!config) return
   const commands = ctx.commands.withSignal(signal)
   const pageSize = config.readPageSize
-  const checkpoint = KV.feishu.seen(thread.key)
+  const checkpoint = seenState(ctx, thread.key)
   const known = new Set(ctx.state.get(checkpoint) ?? [])
-  const initialized = ctx.state.get(KV.feishu.initialized(thread.key))
+  const initialized = ctx.state.get(initializedState(ctx, thread.key))
   if (!initialized) {
     // Mark root and parent messages as seen on first poll so historical context is not ingested as new triggers.
     for (const section of ['root', 'parent']) {
@@ -246,7 +257,7 @@ async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSign
     }
     ctx.state.set(checkpoint, [...known])
   }
-  const direct = ctx.state.get(KV.feishu.chats)?.[ref.chatId] === true
+  const direct = ctx.state.get(chatState(ctx))?.[ref.chatId] === true
   const since = Date.parse(thread.createdAt)
   const root = thread.ref.id.slice(thread.ref.id.indexOf(':') + 1).replace(/#project:[a-z0-9-]+$/, '')
   let resource: string | null = `feishu/${ref.triggerId}/thread`
@@ -262,7 +273,7 @@ async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSign
     const { botId, appId } = bot(ctx)
     for (const message of result.messages.filter(item => !known.has(item.message_id) && !item.deleted).reverse()) {
       if (signal?.aborted) return
-      const trigger = feishuTrigger(topicEvent(message, ref.chatId, direct, root), botId, appId)
+      const trigger = feishuTrigger(topicEvent(message, ref.chatId, direct, root), botId, appId, sourceId(ctx))
       // Ignore messages older than the thread subscription on initial poll.
       if (!trigger || (!initialized && Date.parse(trigger.at) < since)) continue
       await receive(ctx, trigger, true)
@@ -272,5 +283,5 @@ async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSign
     if (initialized && encounteredKnown) break
     resource = result.next_resource
   }
-  ctx.state.set(KV.feishu.initialized(thread.key), true)
+  ctx.state.set(initializedState(ctx, thread.key), true)
 }

@@ -8,6 +8,7 @@ import type { SourceRegistry } from '../sources/registry.ts'
 import type { Outbox } from './outbox.ts'
 import type { Store } from './store.ts'
 import { projectContext } from '../sources/project-context.ts'
+import { deploymentForSource } from '../project-source.ts'
 
 export interface SourceContextDeps {
   readonly store: Pick<Store, 'atomic' | 'get' | 'set' | 'delete' | 'keys' | 'threads' | 'tickets' | 'triggers' | 'read'>
@@ -37,11 +38,23 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
   const health = deps.sources.healthEntries(kind.health, id === kind.kind ? undefined : id)
   const base: SourceContext = {
     sourceId: id,
-    get deployment() { return deps.deployment },
-    commands: deps.commands,
+    get deployment() {
+      const deployment = deps.deployment
+      const botReady = !!(deployment.feishuBots?.[id] ?? (!deployment.feishuBots && id === 'feishu' ? deployment.feishu : undefined))
+      return kind.kind === 'feishu' && botReady ? deploymentForSource(deployment, id) : deployment
+    },
+    get commands() {
+      const deployment = deps.configured() ? deps.deployment : undefined
+      const botReady = !!(deployment?.feishuBots?.[id] ?? (!deployment?.feishuBots && id === 'feishu' ? deployment?.feishu : undefined))
+      return kind.kind === 'feishu' && botReady ? deps.commands.forSource(id) : deps.commands
+    },
     ready: deps.ready,
     configured: () => deps.configured() && (!(kind.kind === 'github' || kind.kind === 'gitlab') || !deps.deployment.projects || !!deps.deployment.projects[id]),
-    get problem() { return (deps.configured() ? deps.deployment.projectProblems?.[id] : undefined) ?? [deps.feishuProblem, deps.setupProblem].find(problem => problem?.place === kind.kind) },
+    get problem() {
+      const deployment = deps.configured() ? deps.deployment : undefined
+      return deployment?.projectProblems?.[id] ?? deployment?.feishuProblems?.[id]
+        ?? [id === kind.kind ? deps.feishuProblem : undefined, deps.setupProblem].find(problem => problem?.place === kind.kind)
+    },
     config: <C extends Record<string, unknown>>(id: string) => {
       const instance = deps.sources.instance<C>(id)
       return instance?.enabled ? instance.config : undefined

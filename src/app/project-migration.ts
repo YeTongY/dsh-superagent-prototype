@@ -1,7 +1,7 @@
 /** 显式、可预览的旧 GitHub 项目迁移；失败时整个事务回滚。 */
 import type { Store } from './store.ts'
 import type { Deployment } from '../deployment.ts'
-import type { Trigger } from '../core/index.ts'
+import { isFeishuSourceId, type Trigger } from '../core/index.ts'
 import { projectSourceId } from '../project-source.ts'
 import { policyVersion, SettingsSchema } from '../policy.ts'
 import { KV } from '../kv.ts'
@@ -65,11 +65,11 @@ export function migrateLegacyGithub(store: Store, options: { dryRun?: boolean } 
   const target = projectSourceId('github', 'github.com', legacy.config.repository)
   if (store.settings().sources[target]) throw new Error('目标项目已存在，不能覆盖已有状态')
   const ids = new Map(store.db.prepare("SELECT id FROM trigger WHERE value ->> '$.source' = 'github'").all().map(row => [String(row.id), `${target}/${String(row.id)}`]))
-  const feishuThread = (value: string) => value.replace(/^((?:feishu:)?oc_[a-zA-Z0-9]+:om_[a-zA-Z0-9_-]+#project:)github$/, `$1${target}`)
+  const feishuThread = (value: string) => value.replace(/^((?:feishu(?:-[a-f0-9]{24})?:)?oc_[a-zA-Z0-9]+:om_[a-zA-Z0-9_-]+#project:)github$/, `$1${target}`)
   const threads = new Map(store.threads.list().flatMap(thread => {
     if (thread.ref.source === 'github') return [[thread.key, `${target}:${thread.ref.id}`] as const]
     const next = feishuThread(thread.key)
-    return thread.ref.source === 'feishu' && next !== thread.key ? [[thread.key, next] as const] : []
+    return isFeishuSourceId(thread.ref.source) && next !== thread.key ? [[thread.key, next] as const] : []
   }))
   const triggerIdFields = new Set(['id', 'triggerId', 'triggerIds', 'primary', 'pending'])
   const threadKeyFields = new Set(['key', 'thread', 'threadKey', 'correlated'])

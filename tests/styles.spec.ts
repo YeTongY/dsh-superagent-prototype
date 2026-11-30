@@ -27,3 +27,7 @@ it('writes one rule per line, each selector once within its block', () => {
     blocks.at(-1)!.push(selector)
   }
 })
+
+it('gives both repository binding pickers a flexible width and leaves the inline listen selector compact', () => {
+  expect(css).toContain('.dt-repo-bind-row > .dt-select:not(.dt-inline-select), .dt-repo-bind-row > .dt-input { flex: 1 1 180px; min-width: 0; }')
+})

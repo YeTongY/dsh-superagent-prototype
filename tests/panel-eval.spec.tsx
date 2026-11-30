@@ -72,6 +72,24 @@ it('keeps the Policy to its rules and each Source\'s part, in that Source\'s own
   expect(all('.dt-part .dt-rows-item .dt-row-label').map(label => label.textContent)).toEqual(['alice'])
 })
 
+it('labels each Feishu Policy tab with its bot name when multiple bots are configured', async () => {
+  const botId = 'feishu-0123456789abcdef01234567'
+  server.settings = { ...server.settings, sources: { ...server.settings.sources,
+    [botId]: { kind: 'feishu', enabled: true, config: { name: '前端助手', cli: 'lark-cli-front', chats: [] } },
+  }, policy: { ...server.settings.policy, sources: { ...server.settings.policy.sources, [botId]: { allowed: [], admission: {} } } } }
+  server.setup = { ...server.setup, accounts: { ...server.setup.accounts!, feishuBots: { ...server.setup.accounts!.feishuBots,
+    [botId]: { appId: 'front_app', brand: 'feishu', botId: 'ou_front', name: '前端助手' } } } }
+  await mount()
+  await click(tab(zh['tab.settings']))
+  await click(find(zh['settingsGroup.eval'], '.dt-settings-link'))
+  const labels = all('.dt-subtab').map(item => item.textContent)
+  expect(labels).toContain('飞书 · Widgets Bot')
+  expect(labels).toContain('飞书 · 前端助手')
+  const botTab = find('飞书 · 前端助手', '.dt-subtab')
+  await click(botTab)
+  expect(botTab.getAttribute('aria-selected')).toBe('true')
+})
+
 it('opens the rule list for an invalid field inside it only', async () => {
   await mount()
   await click(zh['tab.eval'])

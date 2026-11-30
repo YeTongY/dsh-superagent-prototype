@@ -67,7 +67,7 @@ function Assignments({ ticket }: { ticket: TicketPageView }) {
 }
 function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: string }) {
   const { t, navigate } = usePanel()
-  const { state } = usePanelData()
+  const { state, setup } = usePanelData()
   const { mandate, decision } = ticket
   const fact = (item: TicketPageView['basis']['facts'][number]): string => {
     if (item.name === 'legacyAuthority') return valueLabel(t, 'legacy', item.value)
@@ -85,7 +85,7 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
     [t('term.trigger'), <button type="button" className="dt-trigger-link" onClick={() => navigate({ page: 'trigger', id: decision.thread,
       query: { trigger: decision.triggerIds[0] ?? '' } })}>
       <span className="dt-trigger-text">{readableMarkers(t, decision.preview) || t('empty')}</span>
-      <span className="dt-row-meta"><span>{sourceLabel(t, mandate.actor.source, state?.project_orchestrators)} · {actor}</span><When at={decision.at} /></span>
+      <span className="dt-row-meta"><span>{sourceLabel(t, mandate.actor.source, state?.project_orchestrators, setup?.accounts?.feishuBots)} · {actor}</span><When at={decision.at} /></span>
     </button>],
     [t('term.decision'), <div className="dt-kv-stack">
       <span>{decisionMark(t, decision.outcome).label}</span>
@@ -109,7 +109,7 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
 
 export function TicketPage({ id }: { id: string }) {
   const { t, call } = usePanel()
-  const { state } = usePanelData()
+  const { state, setup } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET tickets/:id', { id }), [id])
   const after = async (request: Promise<unknown>) => { await request; await reload() }
   if (!data) return <><PageHead
@@ -130,7 +130,8 @@ export function TicketPage({ id }: { id: string }) {
   const channel = data.channels[0]
   return <>
     <PageHead title={data.title}>
-      {opening?.url && <ActionLink href={opening.url}>{t('openThread', { source: sourceLabel(t, opening.source, state?.project_orchestrators) })}</ActionLink>}
+      {opening?.url && <ActionLink href={opening.url}>{t('openThread', { source: sourceLabel(t, opening.source, state?.project_orchestrators,
+        setup?.accounts?.feishuBots) })}</ActionLink>}
       {data.actions.retry && <ConfirmButton variant="outline" icon="refresh" label={t('retry')} title={t('retryTitle')}
         message={t('retryConfirm', { title: data.title })}
         onConfirm={() => after(call('POST tickets/:id/retry', { id }))} />}
@@ -140,14 +141,16 @@ export function TicketPage({ id }: { id: string }) {
     <div className="dt-row-meta dt-status-line">
       <StageMark state={status.dot} icon={status.icon} label={status.label} />
       <LabelValue label={t('ticketMandateLabel')} value={valueLabel(t, 'strength', data.mandate.strength)} />
-      <LabelValue label={t('ticketActorLabel')} value={`${sourceLabel(t, data.mandate.actor.source, state?.project_orchestrators)} · ${actor}`} />
+      <LabelValue label={t('ticketActorLabel')} value={`${sourceLabel(t, data.mandate.actor.source, state?.project_orchestrators,
+        setup?.accounts?.feishuBots)} · ${actor}`} />
       <LabelValue label={t('ticketUpdatedLabel')} value={when(data.updatedAt, t('lang'))} />
     </div>
     {ended && <Hint>{ended}</Hint>}
     {data.attention && <div className="dt-banner"><span className="dt-banner-label">{t('attentionPrefix')}</span><MarkdownLite
       text={data.attention.question} />
       {channel && <div className="dt-banner-actions">
-        <ActionLink href={channel.url} icon="message">{t('answerIn', { source: valueLabel(t, 'source', channel.source) })}</ActionLink>
+        <ActionLink href={channel.url} icon="message">{t('answerIn', { source: sourceLabel(t, channel.source, state?.project_orchestrators,
+          setup?.accounts?.feishuBots) })}</ActionLink>
       </div>}</div>}
     {/* Ordinary progress stays in the Session/Channels; only a report that halted work (blocked/failed) is shown here. */}
     {data.actions.retry && data.summary && <p className={`dt-banner${failed ? ' dt-danger' : ''}${failedText ? ' dt-mono' : ''}`}>

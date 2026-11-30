@@ -1,7 +1,7 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
+import { isFeishuOrchestratorMessage, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
@@ -113,7 +113,7 @@ export class Tickets extends EnginePart {
     if (current.ended?.by === 'human') throw new UserError('ticketStopped')
     if (!liveTicket(current) && !this.policy().revalidate(current.mandate)) throw new UserError('mandateRevoked')
     if (this.orchestratorHandled(trigger)) throw new UserError('conversationHandled')
-    if (trigger.source === 'feishu' && trigger.human) {
+    if (isFeishuOrchestratorMessage(trigger)) {
       const thread = this.thread(trigger.threads[0]!)
       const gate = this.gate(trigger, thread, this.ticketsOnThread(thread))
       if (!gate.admissible || gate.strength !== 'explicit') throw new UserError('notExplicit')

@@ -16,7 +16,7 @@ import { markdown, plain } from '../src/app/views/text.ts'
 import { policyHistory } from '../src/app/settings-history.ts'
 import { KV } from '../src/kv.ts'
 import { feishuLink } from '../src/sources/feishu-channel.ts'
-import { feishuChannel, feishuTriggerId } from '../src/sources/feishu-trigger.ts'
+import { feishuChannel, feishuSourceId, feishuTriggerId } from '../src/sources/feishu-trigger.ts'
 import { githubLink } from '../src/sources/github-channel.ts'
 import { githubChannel } from '../src/sources/github-trigger.ts'
 import { followupOwners, type ChannelRef } from '../src/core/index.ts'
@@ -112,6 +112,30 @@ it('states each Source by the first state that holds', () => {
     .toEqual({ feishu: 'setup', github: 'setup' })
 })
 
+it('attributes setup and health failures to the matching Feishu instance', () => {
+  const host = views()
+  const source = feishuSourceId('cli_second')
+  const settings = store.settings()
+  store.saveSettings({ ...settings, sources: { ...settings.sources,
+    feishu: { enabled: true, config: {} },
+    [source]: { kind: 'feishu', enabled: true, config: { cli: '/bin/false' } },
+  } })
+  const setup = { place: 'feishu' as const, code: 'feishuNoApp' as const, values: {}, detail: 'second bot failed' }
+  const states = Object.fromEntries(sourcesStatus(host, {}, { feishuProblems: { [source]: setup } }).map(item => [item.id, item.state]))
+  expect(states).toMatchObject({ feishu: 'starting', [source]: 'error' })
+  const runtimeErrors = problems(host, { relay: { state: 'error', detail: 'relay failing' },
+    [`feishu:${source}`]: { state: 'error', detail: 'second loop failed' } }).filter(item => item.kind === 'runtime-error')
+  expect(runtimeErrors).toEqual([{ kind: 'runtime-error', name: 'relay', detail: 'relay failing' }])
+})
+
+it('keeps the Feishu Source ID on overview setup problems for exact settings routing', () => {
+  const host = views()
+  const source = feishuSourceId('cli_second')
+  const problem = { place: 'feishu' as const, code: 'feishuNoApp' as const, values: {}, detail: 'second bot failed' }
+  expect(overview(host, {}, 'v1', load, undefined, { [source]: problem }).problems)
+    .toContainEqual({ kind: 'setup', ...problem, sourceId: source })
+})
+
 it('follows the Ticket\'s stage: a blocked Ticket a person answered since is working, with no retry, note or turn end', () => {
   const host = views()
   const blocked = { state: 'blocked' as const, summary: 'Needs the design file', at: '2026-09-22T00:01:00Z' }
@@ -166,7 +190,8 @@ it('lists an Eval past its deadline, and as dsh-superagent\'s own errors only pa
   const error = (detail: string) => ({ state: 'error' as const, detail })
   const health = { relay: error('relay failing'), reply: error('reply failing'), feishu: error('socket closed'),
     history: error('read failed'),
-    'sync:feishu': error('sync failed'), evals: error('unavailable'), launch: { state: 'ready' as const, detail: '' } }
+    'sync:feishu': error('sync failed'), 'feishu:feishu-aaaaaaaaaaaaaaaaaaaaaaaa': error('second Feishu failed'),
+    evals: error('unavailable'), launch: { state: 'ready' as const, detail: '' } }
   const found = problems(host, health)
   expect(found).toContainEqual({ kind: 'eval-overdue', thread: expect.objectContaining({ key: 'github:1', stage: 'evaluating' }) })
   // Effects are dsh-superagent's own; a Source shows its parts and its Policy sync, and the Evals are listed one by one.

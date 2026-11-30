@@ -33,7 +33,25 @@ it('explains what can be searched when nothing matches', async () => {
   await mount()
   await type(field<HTMLInputElement>(zh.searchLabel), 'nothing')
   await act(async () => { field<HTMLInputElement>(zh.searchLabel).closest('form')!.requestSubmit() }); await settle()
-  expect(text()).toContain('未找到相关记录。可输入消息内容')
+  expect(document.querySelector('.dt-search-head .dt-hint')?.textContent)
+    .toBe('未找到相关记录。可输入消息内容、GitHub PR / Issue 链接、#编号、飞书消息链接或 om_ 消息 ID。')
+  server.setup.accounts = { ...server.setup.accounts!, feishu: null, feishuBots: {} }
+  await remount(en)
+  const search = field<HTMLInputElement>(en.searchLabel)
+  await type(search, 'nothing')
+  await act(async () => { search.closest('form')!.requestSubmit() }); await settle()
+  expect(document.querySelector('.dt-search-head .dt-hint')?.textContent).toBe(en.searchNoneGithub)
+})
+
+it('shows both Feishu bot names in matching messages', async () => {
+  const source = 'feishu-aaaaaaaaaaaaaaaaaaaaaaaa'
+  server.setup.accounts!.feishuBots[source] = { appId: 'front_app', brand: 'feishu', botId: 'ou_front', name: 'Frontend Bot' }
+  server.search.items = [found('e1', '2026-09-20T00:00:00Z'), found('e2', '2026-09-21T00:00:00Z', { source })]
+  await mount(en)
+  const search = field<HTMLInputElement>(en.searchLabel)
+  await type(search, 'message')
+  await act(async () => { search.closest('form')!.requestSubmit() }); await settle()
+  expect(all('.dt-search-results .dt-row-meta > span:first-child').map(item => item.textContent)).toEqual(['Widgets Bot', 'Frontend Bot'])
 })
 
 it('returns to the exact page after a remount of the main panel', async () => {

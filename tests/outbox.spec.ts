@@ -5,6 +5,7 @@ import type { OutboundMessage } from '../src/core/index.ts'
 import { Commands } from '../src/infra/commands.ts'
 import type { SourceKind } from '../src/sources/kind.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { SettingsSchema } from '../src/policy.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -39,4 +40,20 @@ it('keeps a message for a Source that is not installed waiting, and sends it onc
   // A message whose Source was not installed is tried again after 5 seconds.
   await at(5000)
   expect([h.runtime.outbox.status('waiting'), sent.map(message => message.id)]).toEqual(['sent', ['waiting']])
+})
+
+it('drops a queued direct-message reply after its explicit repository binding changes', async () => {
+  const current = h.runtime.store.settings()
+  const source = current.sources.feishu!
+  const config = { ...source.config, directMessages: true, directProjectSourceId: 'github' }
+  h.runtime.store.saveSettings(SettingsSchema.parse({ ...current, sources: { ...current.sources, feishu: { ...source, config } } }))
+  const trigger = feishu('101', 'direct request', { chat_type: 'p2p' })
+  h.runtime.store.triggers.save({ ...trigger, meta: { ...trigger.meta, projectSourceId: 'github' } })
+  const changed = h.runtime.store.settings()
+  h.runtime.store.saveSettings(SettingsSchema.parse({ ...changed, sources: { ...changed.sources, feishu: {
+    ...changed.sources.feishu!, config: { ...changed.sources.feishu!.config, directProjectSourceId: 'gitlab' },
+  } } }))
+  h.runtime.outbox.send({ id: 'stale-direct', channel: trigger.channel!, text: 'late reply', kind: 'reply' })
+  await h.runtime.pump(); await h.runtime.sendReplies()
+  expect(h.runtime.store.receipts.get('stale-direct')).toMatchObject({ status: 'dropped', dropped: { reason: 'projectBindingChanged' } })
 })

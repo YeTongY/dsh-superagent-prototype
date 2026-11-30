@@ -158,7 +158,10 @@ function changeText(t: T, change: HistoryChange, sources: SourceView[],
   const shown = (value: unknown) => value === undefined || value === null || value === '' ? t('unsetValue') : typeof value === 'boolean'
     ? t(value ? 'yes' : 'no')
     : change.code === 'mode' ? valueLabel(t, 'mode', String(value)) : String(value)
-  const repo = change.source ? sourceLabel(t, change.source, projects) : ''
+  const botNames = Object.fromEntries(sources.filter(item => item.kind === 'feishu').map(item => [item.id, {
+    name: typeof item.value.config.name === 'string' && item.value.config.name.trim() || item.bot?.name || '',
+  }]))
+  const repo = change.source ? sourceLabel(t, change.source, projects, botNames) : ''
   const sourceText = source ? (repo && repo !== localized(t, source.title) ? `${localized(t, source.title)} · ${repo}`
     : localized(t, source.title)) : (repo || change.source || '')
   return t(`change.${change.code}`,
@@ -303,10 +306,18 @@ export function SourceField({ field, value, saved, fact, onChange, labels, refre
   const label = localized(t, field.label), hint = localized(t, field.hint)
   switch (field.type) {
     case 'switch': return <SwitchRow label={label} hint={hint} checked={value === true} onChange={onChange} />
-    case 'select': return <Field label={label} hint={hint}>
-      <SegmentedControl className="dt-segmented dt-field-segmented" label={label} value={String(value ?? field.options[0]!.value)}
-        options={field.options.map(option => ({ value: option.value, label: localized(t, option.label) }))} onChange={onChange} />
-    </Field>
+    case 'select': {
+      const options = field.options.map(option => ({ value: option.value, label: localized(t, option.label) }))
+      const selected = String(value ?? options[0]?.value ?? '')
+      return <Field label={label} hint={hint}>
+        {field.control === 'dropdown' || options.length > 3
+          ? <select className="dt-select" value={selected} onChange={event => onChange(event.target.value)}>
+            {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+          </select>
+          : <SegmentedControl className="dt-segmented dt-field-segmented" label={label} value={selected}
+            options={options} onChange={onChange} />}
+      </Field>
+    }
     case 'number': return <Field label={label} hint={hint}>
       <Input type="number" min={field.min} max={field.max} required value={String(value ?? '')}
         onChange={event => onChange(event.target.value === '' ? '' : Number(event.target.value))} />

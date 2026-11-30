@@ -8,6 +8,7 @@ import { SetupError, type SetupProblem } from '../setup.ts'
 import type { ResolvedProject } from '../project-source.ts'
 import { gitlabConfigDirConflicts, resolveGitlabProject, validateGitlabConfigDirs } from '../infra/gitlab.ts'
 import { normalizeHost, normalizeProject, projectSourceId } from '../project-source.ts'
+import { feishuSourceId } from '../sources/feishu-trigger.ts'
 
 export interface SetupHost {
   readonly context: Context
@@ -35,6 +36,7 @@ export class Setup {
   private resolved?: Deployment
   problem?: SetupProblem
   feishuProblem?: SetupProblem
+  feishuProblems: Record<string, SetupProblem> = {}
   /** PATH with the worker shim directory removed so the host's own CLI calls invoke the real binaries. */
   private readonly path: string
   /** Environment variables pointing agent subprocesses at the isolated git config and command shims. */
@@ -51,8 +53,10 @@ export class Setup {
     return this.resolved
   }
   configured(): boolean { return this.resolved !== undefined }
-  /** Resolve deployment accounts and apply the worker environment, recording `SetupError` failures in `problem`/`feishuProblem` and rethrowing unexpected errors. */
+  /** Resolve deployment accounts and apply the worker environment, recording `SetupError` failures in `problem`/`feishuProblems` and rethrowing unexpected errors. */
   async run(settings: Settings): Promise<boolean> {
+    this.feishuProblems = {}
+    this.feishuProblem = undefined
     try { this.resolved = await this.resolve(settings); return true }
     catch (error) {
       if (!(error instanceof SetupError)) throw error
@@ -60,9 +64,9 @@ export class Setup {
       return false
     }
   }
-  /** Trigger a restart to re-run setup, refusing if setup and Feishu are already healthy so running assignments are not interrupted. */
+  /** Trigger a restart to re-run setup, refusing if setup and every Feishu bot are already healthy. */
   check(): void {
-    if (this.configured() && !this.feishuProblem) throw new UserError('setupComplete')
+    if (this.configured() && !Object.keys(this.feishuProblems).length) throw new UserError('setupComplete')
     this.restart()
   }
   /** Defer the restart to the next macrotask so the current HTTP or tool caller receives its response first. */
@@ -73,7 +77,14 @@ export class Setup {
     if (!block.startsWith('source:')) return
     const id = block.slice(7), source = settings.sources[id], kind = source?.kind ?? id
     if (source?.enabled === false) return
-    if (kind === 'feishu') await resolveFeishuBot(machine, source?.config, this.probe())
+    if (kind === 'feishu') {
+      const bot = await resolveFeishuBot(machine, source?.config, this.probe(), this.path)
+      if (!bot) return
+      this.verifyFeishuSource(id, bot)
+      const peers = await this.resolveFeishuPeers(settings, id, true)
+      const duplicate = Object.entries(peers).find(([, peer]) => peer.appId.trim().toLowerCase() === bot.appId.trim().toLowerCase())
+      if (duplicate) throw new SetupError('feishuBotRepeated', { app: bot.appId, otherSource: duplicate[0] })
+    }
     else if (kind === 'gitlab') {
       const resolved = { ...await resolveGitlabProject(source?.config, this.probe(), machine, this.path), id }
       const peers = Object.values(this.resolved?.projects ?? {}).filter(project => project.provider === 'gitlab' && project.id !== id)
@@ -92,6 +103,33 @@ export class Setup {
   private probe() {
     const { context, machine, lifetime } = this.host
     return workerProbe(context.subprocess, machine.stateDir, machine.stateDir, lifetime)
+  }
+  /** Resolve an unpersisted bot through the same worker probe and PATH rules used by startup. */
+  async resolveFeishuBotForCreate(config: unknown, settings?: Settings): Promise<import('../deployment.ts').FeishuBot | undefined> {
+    const bot = await resolveFeishuBot(this.host.machine, config, this.probe(), this.path)
+    if (!bot || !settings) return bot
+    const peers = await this.resolveFeishuPeers(settings, '', true)
+    const duplicate = Object.entries(peers).find(([, peer]) => peer.appId.trim().toLowerCase() === bot.appId.trim().toLowerCase())
+    if (duplicate) throw new SetupError('feishuBotRepeated', { app: bot.appId, otherSource: duplicate[0] })
+    return bot
+  }
+  private verifyFeishuSource(id: string, bot: { appId: string }): void {
+    if (/^feishu-[a-f0-9]{24}$/.test(id) && feishuSourceId(bot.appId) !== id) {
+      throw new SetupError('feishuBotMismatch', { app: bot.appId, source: id })
+    }
+  }
+  private async resolveFeishuPeers(settings: Settings, except: string, includeDisabled = false): Promise<Record<string, { appId: string }>> {
+    const result: Record<string, { appId: string }> = {}
+    for (const [id, source] of Object.entries(settings.sources)) {
+      if (id === except || (source.kind ?? id) !== 'feishu' || (!source.enabled && !includeDisabled)) continue
+      try {
+        const bot = await resolveFeishuBot(this.host.machine, source.config, this.probe(), this.path)
+        if (bot) result[id] = bot
+      } catch (error) {
+        if (!(error instanceof SetupError)) throw error
+      }
+    }
+    return result
   }
   private async resolve(settings: Settings): Promise<Deployment> {
     const { context, machine, lifetime } = this.host
@@ -140,13 +178,31 @@ export class Setup {
       throw new SetupError(problem.code, problem.values)
     }
     const deployment: Deployment = { ...machine, repository: first?.project ?? '', github: { cli: first?.cli ?? '', login: first?.login ?? '', noreply: first?.noreply ?? '' }, projects, projectProblems }
-    const feishu = await resolveFeishuBot(machine, settings.sources.feishu?.config, probe).catch((error: unknown) => {
-      if (!(error instanceof SetupError)) throw error
-      this.feishuProblem = error.problem
-      context.logger.warn('dsh-superagent leaves Feishu out: %s', error.message)
-      return undefined
-    })
-    const resolved = { ...deployment, ...(feishu ? { feishu } : {}) }
+    const feishuBots: NonNullable<Deployment['feishuBots']> = {}
+    const feishuProblems: NonNullable<Deployment['feishuProblems']> = {}
+    const appIds = new Map<string, string>()
+    const feishuSources = Object.entries(settings.sources).filter(([id, value]) => (value.kind ?? id) === 'feishu')
+    for (const [id, source] of feishuSources) {
+      if (!source.enabled) continue
+      try {
+        const bot = await resolveFeishuBot(machine, source.config, probe, this.path)
+        if (!bot) continue
+        this.verifyFeishuSource(id, bot)
+        const identity = bot.appId.trim().toLowerCase()
+        const previous = appIds.get(identity)
+        if (previous) throw new SetupError('feishuBotRepeated', { app: bot.appId, otherSource: previous })
+        appIds.set(identity, id)
+        feishuBots[id] = { ...bot, id }
+      } catch (error) {
+        if (!(error instanceof SetupError)) throw error
+        feishuProblems[id] = error.problem
+        context.logger.warn('Feishu source %s setup failed: %s', id, error.problem.code)
+      }
+    }
+    this.feishuProblems = feishuProblems
+    this.feishuProblem = feishuProblems.feishu ?? Object.values(feishuProblems)[0]
+    const feishu = feishuBots.feishu ?? Object.values(feishuBots)[0]
+    const resolved = { ...deployment, ...(feishu ? { feishu } : {}), feishuBots, feishuProblems }
     const machineProblem = (error: unknown): never => {
       if (error instanceof SetupError) throw error
       throw new SetupError('environmentFailed', { output: error instanceof Error ? error.message : String(error) })

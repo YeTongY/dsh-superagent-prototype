@@ -81,7 +81,7 @@ async function own(file: string, text: string, mode = 0o644): Promise<void> {
  * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
  * Each shim strips the shim directory from PATH before exec so wrapper scripts resolving `gh` or `lark-cli` by name reach the real binary.
  */
-export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu' | 'projects'>, blockedCommands: readonly string[]): Promise<void> {
+export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu' | 'feishuBots' | 'projects'>, blockedCommands: readonly string[]): Promise<void> {
   const { stateDir, repository, github, feishu } = deployment
   const dir = workerBin(stateDir)
   await mkdir(dir, { recursive: true })
@@ -117,7 +117,17 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   }
   await shim('gh', deployment.projects ? projectShim('github') : run(github.cli))
   if (projects.some(project => project.provider === 'gitlab')) await shim('glab', projectShim('gitlab'))
-  await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
+  const feishuBots = deployment.feishuBots ?? (feishu ? { feishu } : {})
+  const botEnvironment = (bot: NonNullable<Deployment['feishu']>): string => [
+    ...(bot.configDir ? [`LARKSUITE_CLI_CONFIG_DIR=${shellQuote(bot.configDir)}; export LARKSUITE_CLI_CONFIG_DIR`] : []),
+    ...(bot.dataDir ? [`LARKSUITE_CLI_DATA_DIR=${shellQuote(bot.dataDir)}; export LARKSUITE_CLI_DATA_DIR`] : []),
+  ].join('\n')
+  const botChoices = Object.entries(feishuBots)
+  const soleBot = botChoices.length === 1 ? botChoices[0] : undefined
+  const larkShim = botChoices.length ? `${withoutShims}\ncase "\${DSH_SUPERAGENT_FEISHU_SOURCE:-}" in\n${botChoices.map(([id, bot]) =>
+    `${shellQuote(id)})\n${botEnvironment(bot)}\nexec ${shellQuote(bot.cli)} "$@"\n;;`).join('\n')}\n${soleBot ? `'')\n${botEnvironment(soleBot[1])}\nexec ${shellQuote(soleBot[1].cli)} "$@"\n;;\n` : ''}*)\n${fail(botChoices.length > 1 ? 'DSH_SUPERAGENT_FEISHU_SOURCE must name a configured Feishu bot.' : 'Unknown Feishu bot source.')}\n;;\nesac`
+    : fail('lark-cli is unavailable: this installation has no Feishu bot.')
+  await shim('lark-cli', larkShim)
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
   }

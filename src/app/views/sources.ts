@@ -26,8 +26,10 @@ export interface SetupState {
   problem?: SetupProblem | undefined
   /** Feishu bot check failure that pauses only the Feishu Source. */
   feishuProblem?: SetupProblem | undefined
+  feishuProblems?: Record<string, SetupProblem>
 }
-export const problemOf = (id: string, setup: SetupState) => setup.deployment?.projectProblems?.[id] ?? [setup.problem, setup.feishuProblem].find(problem => problem?.place === id)
+export const problemOf = (id: string, setup: SetupState) => setup.deployment?.projectProblems?.[id]
+  ?? setup.feishuProblems?.[id] ?? [setup.problem, id === 'feishu' ? setup.feishuProblem : undefined].find(problem => problem?.place === id)
 /** Source lifecycle state in priority order: missing kind, disabled, setup/part error, blocked on global setup, starting, paused, or ready. */
 export type SourceState = 'missing' | 'off' | 'error' | 'setup' | 'starting' | 'paused' | 'ready'
 function sourceState(instance: SourceInstance & { installed: boolean }, parts: { state: string }[], setup: SetupState): SourceState {
@@ -50,7 +52,12 @@ export function sourcesStatus(host: ViewHost, health: HealthMap, setup: SetupSta
   return sources.instances().map(instance => {
     const { health: parts, ...named } = sourceHealth(sources, instance, health)
     const problem = problemOf(instance.id, setup)
-    return { ...named, installed: instance.installed, enabled: instance.enabled, state: sourceState(instance, parts, setup), health: parts,
+    const bot = instance.kind === 'feishu' ? setup.deployment?.feishuBots?.[instance.id]
+      ?? (!setup.deployment?.feishuBots && instance.id === 'feishu' ? setup.deployment?.feishu : undefined) : undefined
+    const configName = typeof instance.config.name === 'string' ? instance.config.name : ''
+    return { ...named, ...(instance.kind === 'feishu' ? { subtitle: configName || bot?.name || bot?.botId || '',
+      ...(bot ? { bot: { appId: bot.appId, botId: bot.botId, name: bot.name, brand: bot.brand } } : {}) } : {}),
+      installed: instance.installed, enabled: instance.enabled, state: sourceState(instance, parts, setup), health: parts,
       ...problem ? { problem } : {}, stats: stats[instance.id] ?? { received: 0, filtered: 0, lastAt: '' }, filtered: filtered(instance.id),
       dropped: dropped.filter(item => item.channel.source === instance.id) }
   })

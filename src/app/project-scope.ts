@@ -1,5 +1,5 @@
 /** Project ownership helpers shared by model-facing reads, candidate cards, and routing tools. */
-import { threadKey, type Decision, type Thread, type Ticket, type Trigger } from '../core/index.ts'
+import { isFeishuSourceId, threadKey, type Decision, type Thread, type Ticket, type Trigger } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
 import { projectForTrigger } from '../project-source.ts'
 import type { Store } from './store.ts'
@@ -19,9 +19,9 @@ export function triggerProjectId(deployment: Deployment | undefined, trigger: Tr
     const projects = deployment.projects
     // Inbound Feishu events must carry the binding chosen when they were accepted. Inferring an old
     // Feishu event from today's sole project could move an old thread when chat bindings change.
-    if (trigger.source === 'feishu') {
+    if (isFeishuSourceId(trigger.source)) {
       const named = trigger.meta.projectSourceId
-      const refs = trigger.threads.filter(ref => ref.source === 'feishu')
+      const refs = trigger.threads.filter(ref => ref.source === trigger.source)
       if (!refs.length) return undefined
       // `undefined` is an old ref with no attribution yet; `null` means contradictory or unknown attribution.
       const owners = refs.map(ref => {

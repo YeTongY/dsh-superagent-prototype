@@ -4,13 +4,14 @@ import type { DecisionRow, ThreadFacts, ThreadRow, TicketRow } from './api.ts'
 import { Icon, Tag } from './controls.tsx'
 import { decisionMark, threadMark, ticketMark } from './marks.ts'
 import { usePanel, usePanelData } from './provider.tsx'
-import { actorName, localized, readableMarkers, reasonLabel, sourceLabel, valueLabel } from './text.ts'
+import { actorName, localized, readableMarkers, reasonLabel, sourceLabel } from './text.ts'
 import { ActionLink, ConfirmButton, LabelValue, SessionButton, StageMark, When } from './widgets.tsx'
 
 export function TicketLine({ ticket, question, onChanged, context }: {
   ticket: TicketRow; question?: boolean; onChanged?: () => Promise<void>; context?: boolean
 }) {
   const { t, call, navigate } = usePanel()
+  const { state, setup } = usePanelData()
   const status = ticketMark(t, ticket)
   const after = async (request: Promise<unknown>) => { await request; await onChanged?.() }
   const note = question && ticket.note && { ...ticket.note, text: readableMarkers(t, ticket.note.text) }
@@ -29,8 +30,8 @@ export function TicketLine({ ticket, question, onChanged, context }: {
       </div>
       {/* Always render the actions container so every Ticket row keeps a uniform three-line height. */}
       <div className="dt-ticket-actions">{onChanged && <>
-        {answer && <ActionLink href={answer.url} icon="message">{t('answerIn', { source: valueLabel(t, 'source',
-          answer.source) })}</ActionLink>}
+        {answer && <ActionLink href={answer.url} icon="message">{t('answerIn', { source: sourceLabel(t, answer.source,
+          state?.project_orchestrators, setup?.accounts?.feishuBots) })}</ActionLink>}
         {ticket.actions.retry && <ConfirmButton variant="outline" icon="refresh" label={t('retry')} title={t('retryTitle')}
           message={t('retryConfirm', { title: ticket.title })}
           onConfirm={() => after(call('POST tickets/:id/retry', { id: ticket.id }))} />}
@@ -103,9 +104,10 @@ export function DecisionLine({ decision }: { decision: DecisionRow }) {
 
 function ThreadChip({ thread }: { thread: Pick<ThreadFacts, 'source' | 'facts' | 'url' | 'title'> }) {
   const { t } = usePanel()
-  const { state } = usePanelData()
+  const { state, setup } = usePanelData()
   const cells = <>
-    <span className="dt-chip-source" title={thread.source}>{sourceLabel(t, thread.source, state?.project_orchestrators)}</span>
+    <span className="dt-chip-source" title={thread.source}>{sourceLabel(t, thread.source, state?.project_orchestrators,
+      setup?.accounts?.feishuBots)}</span>
     {Object.entries(thread.facts).map(([id, fact]) => <span key={id} className={fact.problem ? 'dt-chip-fact dt-chip-problem'
       : 'dt-chip-fact'}>
       {fact.label && <span className="dt-chip-label">{localized(t, fact.label)}</span>}{localized(t, fact.value)}

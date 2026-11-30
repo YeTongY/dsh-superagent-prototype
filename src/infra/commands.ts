@@ -5,6 +5,7 @@ import { promisify } from 'node:util'
 import { z } from 'zod'
 import type { Deployment } from '../deployment.ts'
 import { deploymentForSource } from '../project-source.ts'
+import { isFeishuSourceId } from '../core/model.ts'
 import { CREDENTIAL_ENVIRONMENT, TLS_BYPASS_ENVIRONMENT, workerGitConfig } from './environment.ts'
 
 const exec = promisify(execFile)
@@ -67,6 +68,18 @@ export class Commands {
   get deployment(): Deployment { return this.resolved() }
   get repository(): string { return this.deployment.repository }
   forSource(source: string): Commands {
+    if (isFeishuSourceId(source)) {
+      const deployment = this.deployment
+      const bot = deployment.feishuBots?.[source] ?? (!deployment.feishuBots && source === 'feishu' ? deployment.feishu : undefined)
+      if (!bot) {
+        if (source === 'feishu' && !deployment.feishuBots) return this
+        throw new Error(`飞书机器人尚未完成部署检查：${source}`)
+      }
+      if (source === 'feishu' && !deployment.feishuBots && !bot.configDir && !bot.dataDir) return this
+      return new Commands(() => deploymentForSource(this.deployment, source), { ...this.environment,
+        ...(bot.configDir ? { LARKSUITE_CLI_CONFIG_DIR: bot.configDir } : {}),
+        ...(bot.dataDir ? { LARKSUITE_CLI_DATA_DIR: bot.dataDir } : {}) }, this.signal)
+    }
     if (!this.deployment.projects?.[source]) {
       if (source === 'feishu' || !this.deployment.projects) return this
       throw new Error(`项目尚未完成部署检查：${source}`)

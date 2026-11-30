@@ -15,6 +15,8 @@ import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import { projectSourceId, type ProjectProvider } from '../project-source.ts'
 import { GitlabProjectConfigSchema } from '../infra/gitlab.ts'
+import { feishuSourceId } from '../sources/feishu-trigger.ts'
+import { SetupError } from '../setup.ts'
 
 /**
  * Indicates an optimistic concurrency conflict when saving or syncing a settings block against a stale revision.
@@ -78,7 +80,7 @@ export interface SettingsHost {
   /** Source host passed to source kinds' policy syncs and label refreshes. */
   readonly sourceHost: SourceHost
   /** Setup state, account/command checks, and restart trigger when setup-read fields change. */
-  readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'blockCommands' | 'restart'>
+  readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'blockCommands' | 'restart' | 'resolveFeishuBotForCreate'>
   /** Triggers an immediate pass so work newly allowed by a settings save runs right away. */
   requestPass(): void
 }
@@ -170,6 +172,7 @@ export class Settings {
     const parsed = rules.parse(value, sources, id)
     const current = store.settings()
     const candidate = rules.merge(current, parsed, id)
+    if (kind === 'source' && (candidate.sources[id]?.kind ?? id) === 'feishu') this.checkFeishuChatConflicts(candidate)
     const previousModels = roleModels(current), candidateModels = roleModels(candidate)
     for (const role of ['orchestrator', 'worker', 'reporter'] as const) {
       const model = candidateModels[role]
@@ -198,7 +201,7 @@ export class Settings {
       scope: (input: { source: string; meta: Record<string, unknown> }) => this.host.sources.scope(input, version) })
     const effects = before === after ? new Map() : policyEffects(store.tickets.open(), old, SettingsSchema.parse(settings), scope)
     const notified = [...effects.keys()]
-    const notifySessions = origin !== 'tool' && block !== 'source:feishu' && !modelBlock
+    const notifySessions = origin !== 'tool' && !(block.startsWith('source:feishu')) && !modelBlock
     store.atomic(() => {
       const oldModels = roleModels(old), nextModels = roleModels(settings)
       const changed = (role: keyof typeof oldModels) => JSON.stringify(oldModels[role]) !== JSON.stringify(nextModels[role])
@@ -241,6 +244,36 @@ export class Settings {
     const saved = await this.save(`source:${id}`, { kind: provider, enabled, config }, this.host.store.blockRevision(`source:${id}`), 'panel')
     return { id, ...saved }
   }
+  /** Resolves a bot identity, derives its immutable Source ID, and saves the new instance through normal validation. */
+  async createFeishuBot(config: Record<string, unknown>, enabled = true) {
+    const kind = this.host.sources.kind('feishu')
+    if (!kind) throw new UserError('sourceNotInstalled', { source: 'feishu' })
+    const validated = kind.schema.parse(config)
+    const bot = await this.host.setup.resolveFeishuBotForCreate(validated, this.current())
+    if (!bot) throw new SetupError('feishuCliFailed', { output: '机器人 lark-cli 路径不能为空。' })
+    const id = feishuSourceId(bot.appId)
+    if (this.current().sources[id]) throw new SettingsConflict('该飞书机器人已存在')
+    const saved = await this.save(`source:${id}`, { kind: 'feishu', enabled, config: validated }, this.host.store.blockRevision(`source:${id}`), 'panel')
+    return { id, revision: saved.revision, restarting: saved.restarting,
+      bot: { appId: bot.appId, brand: bot.brand, botId: bot.botId, name: bot.name } }
+  }
+  private checkFeishuChatConflicts(settings: SettingsValue): void {
+    const schema = this.host.sources.kind('feishu')?.schema
+    if (!schema) return
+    const bindings = new Map<string, { source: string; projectSourceId: string }>()
+    for (const [source, value] of Object.entries(settings.sources)) {
+      if ((value.kind ?? source) !== 'feishu') continue
+      const config = schema.parse(value.config) as { chats?: { chatId: string; projectSourceId?: string }[] }
+      for (const chat of config.chats ?? []) {
+        if (!chat.projectSourceId) continue
+        const key = `${chat.chatId}\0${chat.projectSourceId}`
+        const previous = bindings.get(key)
+        if (previous && previous.source !== source) throw new UserError('feishuChatProjectConflict',
+          { chatId: chat.chatId, projectSourceId: chat.projectSourceId, otherSource: previous.source })
+        bindings.set(key, { source, projectSourceId: chat.projectSourceId })
+      }
+    }
+  }
   /**
    * Pauses or resumes processing (new evaluations, worker dispatch, and channel delivery, while Sources continue recording
    * Triggers); saved in its own `'pause'` block so concurrent `executor` edits remain valid across it.
@@ -281,7 +314,7 @@ export class Settings {
     const health = this.syncHealth(id)
     try {
       const revision = store.blockRevision('policy')
-      const part = await sources.kind(id)!.policy!.sync!.run(this.host.sourceHost, sources.policyPart(id)!, this.host.lifetime)
+      const part = await sources.kind(id)!.policy!.sync!.run(this.host.sourceHost, sources.policyPart(id)!, this.host.lifetime, id)
       if (revision !== store.blockRevision('policy')) throw new SettingsConflict('Policy changed during synchronization. Retry with the current settings.')
       const policy = store.settings().policy
       // Skip saving a new revision when the synced list is unchanged.
@@ -308,7 +341,7 @@ export class Settings {
     const kind = instance && sources.kind(instance.kind)
     if (!kind?.refreshLabels) throw new UserError('noLabels')
     const before = store.get(KV.sources.labels(id)) ?? {}
-    const after = await kind.refreshLabels(this.host.sourceHost)
+    const after = await kind.refreshLabels(this.host.sourceHost, undefined, id)
     return { added: Object.entries(after).filter(([key]) => !(key in before)).map(([, name]) => name).sort((a, b) => a.localeCompare(b)) }
   }
 }
