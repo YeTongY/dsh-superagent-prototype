@@ -117,7 +117,11 @@ export class MasterAssessor implements Assessor {
   private evalFor(triggerId: string): { candidate: Candidate; trigger: Trigger } {
     const candidate = this.host.engine.candidate(triggerId)
     if (!candidate) throw new Error('No assessment is in progress for this trigger; it was already decided, timed out, or never reached assessment')
-    if (candidate.strength === 'explicit') throw new Error(EXPLICIT)
+    if (candidate.strength === 'explicit') {
+      const primary = candidate.thread.evaluating?.primary
+      if (primary && primary !== triggerId) throw new Error('The explicit authorization belongs to the primary trigger_id on the candidate card. Each message in the batch has its own authorization. To retry a failed Feishu review, use orchestrator_reporter_retry with the original request and the new retry message.')
+      throw new Error(EXPLICIT)
+    }
     const trigger = candidate.triggers.find(item => item.id === triggerId)!
     return { candidate, trigger }
   }

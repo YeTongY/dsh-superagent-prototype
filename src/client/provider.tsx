@@ -5,6 +5,7 @@ import { caller, usePoll, type ApiMessages, type Call, type SetupView, type Stat
 import type { Route } from './route.ts'
 import STYLES from './client.css?raw'
 import { errorText, setupText, valueLabel, type T } from './text.ts'
+import { userErrorMessageKey } from '../core/errors.ts'
 
 export interface PanelContext {
   t: T
@@ -63,7 +64,7 @@ const messages = (t: T): ApiMessages => ({
   user: ({ code, values }) => {
     const roleValues = code === 'roleModelUnavailable' && values.role
       ? { ...values, role: valueLabel(t, 'modelRole', values.role) } : values
-    return t(`userError.${code}`, roleValues.part
+    return t(`userError.${userErrorMessageKey(code, values)}`, roleValues.part
       ? { ...roleValues, part: valueLabel(t, 'promptPart', roleValues.part) } : roleValues)
   },
 })

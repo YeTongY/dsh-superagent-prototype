@@ -38,6 +38,7 @@ export interface MainToolsHost {
   replyReporter?(runId: string, replyId: string, text: string, projectId?: string): Promise<void>
   /** Starts the native Reporter Session for an explicit human Trigger; the Runtime resolves and validates its ProjectSource. */
   startReporter?(triggerId: string, request: ReporterStartRequest, projectId?: string): Promise<ReporterAutonomousRunView>
+  retryReporter?(originalId: string, retryId: string, projectId?: string): Promise<ReporterAutonomousRunView>
   /** Runs an Engine command initiated by the main Session without emitting self-notifications. */
   quietly<T>(run: () => T): T
 }
@@ -174,7 +175,7 @@ function route(host: MainToolsHost, scope: ProjectScopeHost, item: RouteItem, de
 function routeTool(host: MainToolsHost, scope: ProjectScopeHost): Tool {
   return tool({
     name: 'orchestrator_route',
-    description: `${scope.projectId ? '所有 Trigger 和 Ticket ID 都必须属于当前 ProjectSource。' : ''}按 dispatch 为候选路由：具体实施/执行请求可 accept 或 attach；真人要求停止时 stop；无需处理时 ignore。开放审查、测试或寻找未知问题先用 orchestrator_reporter_start，即使要求发现后修复也先确认问题；已知缺陷直接交 Worker。各项按序独立执行，推断候选走 orchestrator_eval_decide。`,
+    description: `${scope.projectId ? 'ID 限于当前 ProjectSource。' : ''}按 dispatch 逐项路由。明确实施可 accept 或 attach，真人要求停止用 stop，无需处理用 ignore。开放审查先用 orchestrator_reporter_start，推断候选走 orchestrator_eval_decide。`,
     schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
     execute: async ({ decisions }) => {
       const decided = new Map<string, string>()
@@ -210,7 +211,7 @@ export function mainTools(host: MainToolsHost, agent: Agent, projectId?: string)
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal), scope.projectId),
     ...(host.startReporter ? [tool({
       name: 'orchestrator_reporter_start',
-      description: '开启 DSH Reporter 做开放审查、测试或找未知问题；即使要求发现后修复也先确认。已知缺陷和明确实施交 Worker。trigger_id 必须是未处理、当前策略明确授权的人类 Trigger；无活动 Eval 时会重新校验。已答复、澄清或处理的 Trigger 不能重用。项目由 Runtime 确定；relay/finding 不授权。goal 保留原请求，仅启用已授权能力。无关联工单时省略 ticket_id；只能绑定同项目工单。飞书可能需派工时保留原 Trigger。',
+      description: '开放审查先用 Reporter，即使要求发现后修复。用未处理、当前策略明确授权的真人 trigger_id。goal 与权限限于原请求；仅绑定关联的同项目工单，无工单时省略 ticket_id。',
       schema: ReporterStartSchema,
       execute: async ({ trigger_id, ticket_id, ...request }) => {
         const ticketId = optionalToolId(ticket_id)
@@ -218,7 +219,19 @@ export function mainTools(host: MainToolsHost, agent: Agent, projectId?: string)
         if (ticketId) assertTicket(host, scope, ticketId)
         const run = await host.startReporter!(trigger_id, { ...request, ...(ticketId ? { ticket_id: ticketId } : {}) }, scope.projectId)
         if (scope.projectId && run.project_source_id !== scope.projectId) throw new Error('Reporter Session belongs to another ProjectSource')
-        return { started: true, trigger_id, run_id: run.id, session_id: run.session_id, project_source_id: run.project_source_id, status: run.status }
+        return { started: run.status !== 'failed', trigger_id, run_id: run.id, session_id: run.session_id, project_source_id: run.project_source_id, status: run.status,
+          ...(run.status === 'failed' ? { next_action: '这是上一次失败的运行。若原发起人已在同一飞书话题要求重试，用 orchestrator_reporter_retry 提交原审查与新重试消息各自的触发 ID。' } : {}) }
+      },
+    })] : []),
+    ...(host.retryReporter ? [tool({
+      name: 'orchestrator_reporter_retry',
+      description: '原发起人在同一飞书话题明确要求重试已失败的 Reporter 时调用。original_trigger_id 是原审查请求，retry_trigger_id 是用户新发的重试消息。沿用已保存的目标、工单、模式与权限。',
+      schema: z.object({ original_trigger_id: z.string().min(1), retry_trigger_id: z.string().min(1) }).strict(),
+      execute: async ({ original_trigger_id, retry_trigger_id }) => {
+        assertTrigger(host, scope, original_trigger_id)
+        assertTrigger(host, scope, retry_trigger_id)
+        const run = await host.retryReporter!(original_trigger_id, retry_trigger_id, scope.projectId)
+        return { run_id: run.id, session_id: run.session_id, project_source_id: run.project_source_id, status: run.status }
       },
     })] : []),
     routeTool(host, scope),

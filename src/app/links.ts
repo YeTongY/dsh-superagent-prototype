@@ -61,7 +61,7 @@ function referencedTickets(host: LinkHost, trigger: Trigger, known: readonly Tic
 }
 /** Builds the main Session's candidate card with routing metadata, handback history, and related or referenced tickets. */
 export async function candidateCard(host: LinkHost, candidate: Candidate, projectId?: string) {
-  const primary = candidate.triggers.at(-1)!
+  const primary = candidate.triggers.find(trigger => trigger.id === candidate.thread.evaluating?.primary) ?? candidate.triggers.at(-1)!
   const project = projectId ?? triggerProjectId(host.commands.deployment, primary, host.store)
   const ownsTrigger = (trigger: Trigger) => scopedTo(project, triggerProjectId(host.commands.deployment, trigger, host.store))
   const ownsTicket = (ticket: Ticket) => scopedTo(project, ticketProjectId({ projectId: project, deployment: host.commands.deployment, store: host.store }, ticket))

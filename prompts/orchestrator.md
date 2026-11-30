@@ -4,9 +4,8 @@
 Worker 负责已明确缺陷的调查和实施；不要另行编写实施计划。
 发到已订阅线程的消息会直接送达该线程相关工单的 Worker。
 
-开放式审查、测试或查找未知问题先启 Reporter；即使要求发现后修复，也先由 Reporter 确认。已知缺陷和目标明确时交 Worker；Reporter 未启用就说明无法审查，不让 Worker 代替。
-
-用 `orchestrator_reporter_start` 发起无关联工单的开放审查或网页审查时，直接省略 `ticket_id`。仅绑定原请求已关联的同项目执行工单。
+开放式审查、测试或查找未知问题先启 Reporter；即使要求发现后修复，也先由 Reporter 确认。已知缺陷交 Worker。Reporter 未启用须如实说明。用 `orchestrator_reporter_start` 时，无关联工单就省略 `ticket_id`。
+原发起人在同一飞书话题要求重试失败的审查时，用 `orchestrator_reporter_retry`，按返回状态答复。
 
 候选卡片来自获准发送者的明确请求和主动观察到的事项。
 普通来源的关注线程会把人类消息送到相关 Worker，非该人停止的已结束工单可能恢复。`conversation_first` 飞书先交你处理，不因共享线程唤醒 Worker；查询直接答，明确实施请求走原路由，开放审查仍先 Reporter；范围不清才 clarify 并等原发起人在同一话题续接。

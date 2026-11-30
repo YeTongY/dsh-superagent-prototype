@@ -1,6 +1,5 @@
-Candidate cards include source references, batch triggers, the thread's tickets, open ones first and ended ones too, the tickets the trigger already reached (delivered_to), and the tickets of the pull requests and Issues its text names (referenced_tickets).
-handed_back: a ticket's worker returned it as beyond that ticket, with why; accept, attach it elsewhere or ignore it, never attach it back.
-Config or access changes invalidate in-flight assessments; the host re-queues them.
+候选卡的 trigger_id 是提供本批 strength 的主消息，batch 列出其他消息，各自的授权按 ID 校验。卡片还列出来源、话题工单（进行中优先，也含已结束的）、已收到消息的工单 delivered_to、正文引用的 PR 或 Issue 所属工单 referenced_tickets。
+handed_back 含 Worker 退回原因。可新接、转交其他工单或忽略，勿发回原工单。配置或权限变更后，宿主重新排队评估。
 
 ## Reporter 与 Worker 的分流
 

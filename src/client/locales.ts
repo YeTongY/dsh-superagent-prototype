@@ -1,7 +1,7 @@
 /**
  * Bilingual UI dictionaries (`[zh, en]`) and glossary groupings, following the domain terms in `docs/001-domain.md`.
  */
-import { USER_ERRORS } from '../core/errors.ts'
+import { FEISHU_MENTION_REQUIRED, USER_ERRORS } from '../core/errors.ts'
 import { SETUP_PROBLEMS } from '../setup.ts'
 import { HEALTH_TEXT } from '../sources/host.ts'
 
@@ -894,6 +894,8 @@ const TEXT = {
   'userError.evalFinished': ['判断 {eval} 已结束或已被替代，请针对当前最新判断操作。', USER_ERRORS.evalFinished[1]],
   'userError.notAdmissible': ['该消息未通过触发权限检查：{reason}', USER_ERRORS.notAdmissible[1]],
   'userError.notExplicit': ['只有白名单成员的明确请求可以执行；自动识别候选请使用 orchestrator_eval 和 orchestrator_eval_decide。', USER_ERRORS.notExplicit[1]],
+  'userError.feishuMentionRequired': ['Reporter 未启动。发送者已在白名单中，但这条飞书群消息没有点名本机器人的提及记录。粘贴成纯文字的机器人名字不会生成提及。发起新审查时，请输入 @，从候选列表选中本机器人后重新发送。如果是在原话题重试失败的审查，请使用 orchestrator_reporter_retry。', FEISHU_MENTION_REQUIRED],
+  'userError.invalidReporterRetry': ['重试失败的 Reporter 需要原发起人在同一飞书话题中发送新的重试请求，并且当前策略仍须允许该请求。', USER_ERRORS.invalidReporterRetry[1]],
   'userError.ticketStopped': ['该工单已被人工停止；如需继续请通过 orchestrator_route 重新接单。', USER_ERRORS.ticketStopped[1]],
   'userError.mandateRevoked': ['按当前策略该工单授权已失效；如需继续请通过 orchestrator_route 重新接单。', USER_ERRORS.mandateRevoked[1]],
   'userError.notRetryable': ['仅支持重试进行中且最近一次状态为「失败 / 受阻」（之后无新人类消息）或「消息送达失败」的工单。', USER_ERRORS.notRetryable[1]],
